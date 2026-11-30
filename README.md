@@ -279,3 +279,9 @@ Você pode rodar por qualquer uma das opções:
 > [!TIP]
 > Os inicializadores `autqs.bat` e `autqs-chat.bat` detectam automaticamente o interpretador Python 64-bit instalado no seu sistema (`py -3-64`, `Program Files` ou `AppData`), configuram o `PYTHONPATH` e iniciam a aplicação sem necessidade de configurações manuais.
 
+
+---
+
+## Licença
+
+Copyright (c) 2026 Fernando Bernardo Zen Garcia Formoso. Distribuído sob a licença [MIT](LICENSE).
