@@ -316,7 +316,10 @@ DY_CA_ESPESSURA = -14.0   # base do "h=.." abaixo do cruzamento (17 cm abaixo do
 
 
 def _diagonais(segs, tol: float = 0.5):
-    """Junta segmentos colineares (diagonal interrompida por viga, furo etc.) numa só diagonal."""
+    """
+    Junta segmentos colineares (diagonal interrompida por viga, furo etc.) numa só diagonal.
+    Cada diagonal vem como (x1, y1, x2, y2, [índices dos segmentos que a formam]).
+    """
     import math
     norm = []
     for x1, y1, x2, y2 in segs:
@@ -330,6 +333,7 @@ def _diagonais(segs, tol: float = 0.5):
             continue
         usado[i] = True
         grupo = [s]
+        indices = [i]
         ux, uy = s[2] - s[0], s[3] - s[1]
         n = math.hypot(ux, uy)
         if n < 1e-9:
@@ -350,18 +354,19 @@ def _diagonais(segs, tol: float = 0.5):
                     continue
                 usado[j] = True
                 grupo.append(t)
+                indices.append(j)
                 mudou = True
         pts = [(g[0], g[1]) for g in grupo] + [(g[2], g[3]) for g in grupo]
         proj = [(q[0] - s[0]) * ux + (q[1] - s[1]) * uy for q in pts]
         a, b = pts[proj.index(min(proj))], pts[proj.index(max(proj))]
-        out.append((a[0], a[1], b[0], b[1]))
+        out.append((a[0], a[1], b[0], b[1], indices))
     return out
 
 
 def _cruzamento(a, b):
     """Ponto de cruzamento de dois segmentos e a posição relativa (t, u) em cada um."""
-    x1, y1, x2, y2 = a
-    x3, y3, x4, y4 = b
+    x1, y1, x2, y2 = a[:4]
+    x3, y3, x4, y4 = b[:4]
     den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
     if abs(den) < 1e-9:
         return None
@@ -372,20 +377,24 @@ def _cruzamento(a, b):
 
 def detectar_x_lajes(dwg: Any, na_estrutura):
     """
-    X de laje (nível 241) da planta: (cruzamento, retângulo envolvente) de cada par de
-    diagonais que se cruzam. Primeiro os X "cheios" (cruzam perto do meio das duas),
-    depois os que sobraram com diagonal parcial.
+    X de laje (nível 241) da planta: (cruzamento, retângulo envolvente, posições dos
+    elementos que o desenham) de cada par de diagonais que se cruzam. Primeiro os X
+    "cheios" (cruzam perto do meio das duas), depois os que sobraram com diagonal parcial.
     """
     it = dwg.iterator
     it.Begin()
-    segs = []
+    segs, pos_seg = [], []
     while True:
-        if it.GetElementReadPosition() and it.level == NIVEL_X_LAJE and na_estrutura(it.x1, it.y1):
+        pos = it.GetElementReadPosition()
+        if pos and it.level == NIVEL_X_LAJE and na_estrutura(it.x1, it.y1):
             if it.elementName == "Linha":
                 segs.append((it.x1, it.y1, it.x2, it.y2))
+                pos_seg.append(pos)
             elif it.elementName == "Polyline":
                 pts = [it.GetPolylinePt(i) for i in range(it.xySize)]
-                segs += [(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(len(pts) - 1)]
+                for i in range(len(pts) - 1):
+                    segs.append((pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]))
+                    pos_seg.append(pos)
         if not it.Next():
             break
     diag = [d for d in _diagonais(segs) if abs(d[2] - d[0]) > 5 and abs(d[3] - d[1]) > 5]
@@ -399,7 +408,8 @@ def detectar_x_lajes(dwg: Any, na_estrutura):
                 if c and faixa[0] < c[2] < faixa[1] and faixa[0] < c[3] < faixa[1]:
                     px = [diag[i][0], diag[i][2], diag[j][0], diag[j][2]]
                     py = [diag[i][1], diag[i][3], diag[j][1], diag[j][3]]
-                    xs.append(((c[0], c[1]), (min(px), min(py), max(px), max(py))))
+                    posicoes = sorted({pos_seg[k] for k in diag[i][4] + diag[j][4]})
+                    xs.append(((c[0], c[1]), (min(px), min(py), max(px), max(py)), posicoes))
                     usados |= {i, j}
     return xs
 
@@ -436,9 +446,10 @@ def ler_marcas_contrapiso(TQSDwg: Any, caminho: str, caminho_for: str):
 
 def inserir_contrapiso(dwg: Any, na_estrutura, marcas_ref, espessura: Optional[float]) -> Dict[str, Any]:
     """
-    Escreve "CA" e "h=.." no cruzamento de cada X de laje que tinha "CA" na referência
-    (ou de todos os X, quando só a espessura é dada). Os textos ficam alinhados à esquerda,
-    centrados pela largura do "h=..", como na prancha emitida.
+    Troca o X de cada laje de contrapiso por "CA" e "h=..": apaga as diagonais do X
+    (nível 241) e escreve os textos no cruzamento. Vale para os X que tinham "CA" na
+    referência (ou todos, quando só a espessura é dada). Os textos ficam alinhados à
+    esquerda, centrados pela largura do "h=..", como na prancha emitida.
     """
     cas = [(x, y) for lvl, x, y, t in marcas_ref if lvl == NIVEL_CA and t == "CA"]
     esp_ref = [t for lvl, x, y, t in marcas_ref if lvl == NIVEL_CA_ESPESSURA and t.lower().startswith("h=")]
@@ -457,11 +468,15 @@ def inserir_contrapiso(dwg: Any, na_estrutura, marcas_ref, espessura: Optional[f
     alvo = [x for x in xs if any(contem(x, p) for p in cas)] if cas else xs
     sem_x = [[round(p[0], 1), round(p[1], 1)] for p in cas if not any(contem(x, p) for x in xs)]
 
+    # apaga do fim para o início: as posições anteriores continuam válidas
+    for p in sorted({p for x in alvo for p in x[2]}, reverse=True):
+        dwg.edit.Erase(p)
+
     largura = max(LARGURA_CARACTERE * ALTURA_CA * 2,
                   LARGURA_CARACTERE * ALTURA_CA_ESPESSURA * len(texto_esp or ""))
     dwg.draw.color = -1  # cor do nível
     dwg.draw.style = 0
-    for (cx, cy), _ in alvo:
+    for (cx, cy), _, _ in alvo:
         x0 = cx - largura / 2.0
         dwg.draw.level = NIVEL_CA
         dwg.draw.Text(x0, cy + DY_CA, ALTURA_CA, 0.0, "CA")
@@ -472,7 +487,8 @@ def inserir_contrapiso(dwg: Any, na_estrutura, marcas_ref, espessura: Optional[f
         "x_lajes": len(xs),
         "marcados": len(alvo),
         "espessura": texto_esp,
-        "x_sem_marca": [[round(c[0], 1), round(c[1], 1)] for c, _ in xs if all(c != a[0] for a in alvo)],
+        "x_apagados": len(alvo),
+        "x_sem_marca": [[round(x[0][0], 1), round(x[0][1], 1)] for x in xs if all(x[0] != a[0] for a in alvo)],
         "marcas_sem_x": sem_x,
     }
 
