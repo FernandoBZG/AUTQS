@@ -107,7 +107,8 @@ class GeometriaCASkill(BaseSkill):
                 pasta_pavimento=pasta_pav,
                 nome_pavimento=nome_pav_resolvido,
                 nome_edificio=os.path.basename(caminho_ed),
-                escala=float(escala)
+                escala=float(escala),
+                caminho_referencia=kwargs.get("caminho_referencia") or None,
             )
             resultado["edificio"] = os.path.basename(caminho_ed)
             resultado["pavimento"] = nome_pav_resolvido

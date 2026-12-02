@@ -18,6 +18,132 @@ def _cor_crua(dwg_origem: Any, pos: int) -> int:
         return -1
 
 
+# Limites da prancha (título à esquerda/acima da estrutura, notas à direita/acima,
+# estrutura abaixo de Y_ESTRUTURA), medidos na prancha padrão cuja moldura (nível 100)
+# começa em MOLDURA_ORIGEM. Numa referência com a moldura em outro lugar (origem do
+# modelo alterada), todos os limites andam junto com a moldura.
+MOLDURA_ORIGEM = (9082.1, -4301.1)
+Y_ESTRUTURA = -2350.0
+X_NOTAS = 16200.0
+
+
+def _offset_moldura(TQSDwg: Any, caminho: str) -> Tuple[float, float]:
+    """Quanto a moldura (canto inferior esquerdo das linhas do nível 100) está deslocada da padrão."""
+    dwg = TQSDwg.Dwg()
+    dwg.file.Open(caminho)
+    it = dwg.iterator
+    it.Begin()
+    xmin = ymin = None
+    while True:
+        if it.GetElementReadPosition() and it.level == 100 and it.elementName == "Linha":
+            x, y = min(it.x1, it.x2), min(it.y1, it.y2)
+            xmin = x if xmin is None else min(xmin, x)
+            ymin = y if ymin is None else min(ymin, y)
+        if not it.Next():
+            break
+    dwg.file.Close()
+    if xmin is None:
+        return 0.0, 0.0
+    return xmin - MOLDURA_ORIGEM[0], ymin - MOLDURA_ORIGEM[1]
+
+
+def _rotulos_estrutura(TQSDwg: Any, caminho: str, so_estrutura: bool, ox: float = 0.0, oy: float = 0.0) -> Dict[Tuple[int, str], List[Tuple[float, float]]]:
+    """Posições dos rótulos de vigas/pilares/lajes (V12, P3, L5) por (nível, texto)."""
+    dwg = TQSDwg.Dwg()
+    dwg.file.Open(caminho)
+    it = dwg.iterator
+    it.Begin()
+    rot: Dict[Tuple[int, str], List[Tuple[float, float]]] = {}
+    while True:
+        if it.GetElementReadPosition() and it.elementName == "Texto":
+            t = it.text.strip()
+            if t[:1] in "VPL" and t[1:].isdigit():
+                if not so_estrutura or (it.y1 < Y_ESTRUTURA + oy and it.x1 < X_NOTAS + ox):
+                    rot.setdefault((it.level, t), []).append((it.x1, it.y1))
+        if not it.Next():
+            break
+    dwg.file.Close()
+    return rot
+
+
+def _pontos_contorno(TQSDwg: Any, caminho: str, so_estrutura: bool, ox: float = 0.0, oy: float = 0.0) -> List[Tuple[float, float]]:
+    """Pontos iniciais das linhas de contorno (nível 235) da estrutura."""
+    dwg = TQSDwg.Dwg()
+    dwg.file.Open(caminho)
+    it = dwg.iterator
+    it.Begin()
+    pts = []
+    while True:
+        if it.GetElementReadPosition() and it.elementName == "Linha" and it.level == 235:
+            if not so_estrutura or (it.y1 < Y_ESTRUTURA + oy and it.x1 < X_NOTAS + ox):
+                pts.append((it.x1, it.y1))
+        if not it.Next():
+            break
+    dwg.file.Close()
+    return pts
+
+
+def calcular_deslocamento(TQSDwg: Any, caminho_ref: str, caminho_for: str, ox: float = 0.0, oy: float = 0.0) -> Tuple[float, float, int]:
+    """
+    Deslocamento (dx, dy) tal que ponto_ref = ponto_for + (dx, dy).
+
+    Quando a origem do modelo muda, o FOR novo sai em outras coordenadas e a moldura,
+    o título e as notas da prancha antiga precisam ser transladados junto. Os candidatos
+    vêm dos rótulos de vigas/pilares presentes nos dois desenhos (a posição do texto varia
+    com a largura do rótulo); o escolhido é o que faz coincidir mais pontos de contorno.
+    Devolve também o número de pontos coincidentes (0 = sem casamento confiável).
+    """
+    ra = _rotulos_estrutura(TQSDwg, caminho_ref, True, ox, oy)
+    rb = _rotulos_estrutura(TQSDwg, caminho_for, False)
+    votos: Counter = Counter()
+    for k, pa in ra.items():
+        pb = rb.get(k)
+        if pb and len(pa) == 1 and len(pb) == 1:
+            votos[(round(pa[0][0] - pb[0][0], 1), round(pa[0][1] - pb[0][1], 1))] += 1
+    candidatos = [d for d, _ in votos.most_common(10)]
+    if (0.0, 0.0) not in candidatos:
+        candidatos.append((0.0, 0.0))
+
+    pa = _pontos_contorno(TQSDwg, caminho_ref, True, ox, oy)
+    pb = {(round(x, 1), round(y, 1)) for x, y in _pontos_contorno(TQSDwg, caminho_for, False)}
+    melhor, melhor_n = (0.0, 0.0), -1
+    for dx, dy in candidatos:
+        n = sum(1 for x, y in pa if (round(x - dx, 1), round(y - dy, 1)) in pb)
+        if n > melhor_n:
+            melhor, melhor_n = (dx, dy), n
+    return melhor[0], melhor[1], max(melhor_n, 0)
+
+
+def _geom_transladada(name: str, geom: Any, dx: float, dy: float) -> Any:
+    """A assinatura de _geom_elemento levada das coordenadas da referência para as do FOR."""
+    if dx == 0 and dy == 0:
+        return geom
+    m = lambda x, y: (round(x - dx, 2), round(y - dy, 2))
+    if name == "Linha":
+        a, b = m(*geom[0]), m(*geom[1])
+        return (min(a, b), max(a, b))
+    if name == "Texto":
+        return m(geom[0], geom[1]) + (geom[2], geom[3])
+    if name == "Circulo":
+        return m(geom[0], geom[1]) + (geom[2],)
+    return tuple(m(x, y) for x, y in geom)
+
+
+def _geom_elemento(it: Any, name: str) -> Any:
+    """Assinatura geométrica do elemento corrente (para descartar cópias repetidas)."""
+    if name == "Linha":
+        a = (round(it.x1, 2), round(it.y1, 2))
+        b = (round(it.x2, 2), round(it.y2, 2))
+        return (min(a, b), max(a, b))
+    if name == "Texto":
+        return (round(it.x1, 2), round(it.y1, 2), round(it.textHeight, 2), it.text)
+    if name == "Circulo":
+        return (round(it.xc, 2), round(it.yc, 2), round(it.radius, 2))
+    if name == "Polyline":
+        return tuple((round(p[0], 2), round(p[1], 2)) for p in (it.GetPolylinePt(i) for i in range(it.xySize)))
+    return None
+
+
 class CAGeometryBuilder:
     """
     Construtor e montador executivo de pranchas de Geometria de Concreto Armado (TQS CA).
@@ -38,7 +164,9 @@ class CAGeometryBuilder:
         nome_edificio: str = "",
         for_dwg_nome: Optional[str] = None,
         geo_dwg_nome: Optional[str] = None,
-        escala: float = 50.0
+        escala: float = 50.0,
+        caminho_referencia: Optional[str] = None,
+        deslocamento: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, Any]:
         """
         Executa a montagem completa da geometria executiva do pavimento:
@@ -84,6 +212,10 @@ class CAGeometryBuilder:
                 geo_dwg_nome = f"GEO_{nome_pavimento.replace('PISO DO ', '')}.DWG"
 
         caminho_geo = os.path.join(pasta_pavimento, geo_dwg_nome)
+        if caminho_referencia:
+            if not os.path.isfile(caminho_referencia):
+                raise FileNotFoundError(f"GEO de referência não encontrado: {caminho_referencia}")
+            caminho_ref = caminho_referencia
         if not caminho_ref:
             caminho_ref = caminho_geo
 
@@ -92,16 +224,38 @@ class CAGeometryBuilder:
         bkp_path = criar_backup(caminho_geo)
         backup_criado = bkp_path is not None
 
+        # A referência é lida de uma cópia temporária: caminhos longos (ex.: dentro de
+        # backup_claude) são lidos de forma inconsistente pelo TQSDwg.
+        import tempfile
+        tmp_ref = None
+        if os.path.exists(caminho_ref):
+            fd, tmp_ref = tempfile.mkstemp(suffix=".DWG", prefix="georef_")
+            os.close(fd)
+            shutil.copy2(caminho_ref, tmp_ref)
+
+        # Deslocamento entre a estrutura da prancha de referência e o FOR atual
+        # (muda quando a origem do modelo é alterada).
+        # ``deslocamento`` (ponto_ref = ponto_for + d) força o valor quando a estrutura da
+        # referência já não está nas coordenadas da moldura (ex.: GEO montado antes da correção).
+        dx, dy, pontos_casados = 0.0, 0.0, 0
+        ox, oy = _offset_moldura(self.TQSDwg, tmp_ref) if tmp_ref else (0.0, 0.0)
+        if deslocamento is not None:
+            dx, dy = float(deslocamento[0]), float(deslocamento[1])
+            pontos_casados = -1
+        elif tmp_ref:
+            dx, dy, pontos_casados = calcular_deslocamento(self.TQSDwg, tmp_ref, caminho_for, ox, oy)
+
         # 2. Coleta de elementos de prancha (Moldura, Título, Notas) da prancha de referência
         moldura_elems = []
         title_elems = []
         notes_elems = []
 
-        if os.path.exists(caminho_ref):
+        if tmp_ref:
             dwg_src = self.TQSDwg.Dwg()
-            dwg_src.file.Open(caminho_ref)
+            dwg_src.file.Open(tmp_ref)
             it = dwg_src.iterator
             it.Begin()
+            vistos = set()  # chaves de elementos de nota já coletados (descarta duplicatas exatas)
 
             while True:
                 pos_src = it.GetElementReadPosition()
@@ -109,6 +263,15 @@ class CAGeometryBuilder:
                     cor = _cor_crua(dwg_src, pos_src)  # pos só vale dentro deste Open
                     lvl = it.level
                     name = it.elementName
+                    # Blocos são explodidos: o iterador percorre os elementos internos já em
+                    # coordenadas globais, e eles são copiados soltos. Reinserir o bloco também
+                    # duplicaria esses elementos a cada execução (e nem todo bloco existe no FOR).
+                    # "Indefinido" é o 1º elemento do DWG lido com o buffer de polilinha de outro
+                    # elemento; copiá-lo criava uma polilinha repetida a cada execução.
+                    if name in ("Bloco", "Fim de bloco", "Indefinido"):
+                        if not it.Next():
+                            break
+                        continue
                     x = it.x1
                     y = it.y1
                     is_zero = (x == 0.0 and y == 0.0 and name in ["Fim de bloco", "Fim de objeto", "Objeto"])
@@ -121,50 +284,61 @@ class CAGeometryBuilder:
                             moldura_elems.append(("Texto", cor, it.style, it.x1, it.y1, it.textHeight, it.textAngle, it.text))
 
                     # Título Executivo
-                    elif lvl in [222, 250] and x <= 11000 and y >= -2300:
+                    elif lvl in [222, 250] and x <= 11000 + ox and y >= -2300 + oy:
                         if name == "Texto":
                             title_elems.append(("Texto", lvl, cor, it.style, it.x1, it.y1, it.textHeight, it.textAngle, it.text))
 
-                    # Notas Técnicas e Legendas (X >= 16200 e Y >= -2350)
-                    elif x >= 16200 and y >= -2350 and lvl != 100 and not is_zero:
+                    # Notas Técnicas e Legendas (X >= 16200 e Y >= -2350 na prancha padrão)
+                    elif x >= X_NOTAS + ox and y >= Y_ESTRUTURA + oy and lvl != 100 and not is_zero:
                         item = {"name": name, "level": lvl, "color": cor, "style": it.style}
+                        geom = _geom_elemento(it, name)
                         if name == "Linha":
                             item["coords"] = (it.x1, it.y1, it.x2, it.y2)
-                            notes_elems.append(item)
                         elif name == "Texto":
                             item["coords"] = (it.x1, it.y1, it.textHeight, it.textAngle, it.text)
-                            notes_elems.append(item)
                         elif name == "Circulo":
                             item["coords"] = (it.xc, it.yc, it.radius)
-                            notes_elems.append(item)
-                        elif name in ["Polyline", "Indefinido"]:
-                            item["name"] = "Polyline"
-                            pts = [it.GetPolylinePt(i) for i in range(it.xySize)]
-                            item["pts"] = pts
-                            notes_elems.append(item)
-                        elif name == "Bloco":
-                            item["block"] = (it.blockName, it.x1, it.y1, it.xScale, it.yScale, it.insertAngle)
-                            notes_elems.append(item)
+                        elif name == "Polyline":
+                            item["pts"] = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                        if geom is not None:
+                            # chave em coordenadas do FOR, para comparar com o que o FOR já tem
+                            chave = (name, lvl, cor, _geom_transladada(name, geom, dx, dy))
+                            item["chave"] = chave
+                            if chave not in vistos:
+                                vistos.add(chave)
+                                notes_elems.append(item)
                 if not it.Next():
                     break
             dwg_src.file.Close()
+            try:
+                os.remove(tmp_ref)
+            except OSError:
+                pass
 
         # 3. Base pura a partir do FOR000x.DWG
         shutil.copy2(caminho_for, caminho_geo)
         dwg_geo = self.TQSDwg.Dwg()
         dwg_geo.file.Open(caminho_geo)
 
-        # 4. Purgar cabeçalho provisório do TQS
+        # 4. Purgar cabeçalho provisório do TQS (limites em coordenadas da referência,
+        #    convertidos para as do FOR pelo deslocamento)
         it_g = dwg_geo.iterator
         it_g.Begin()
         to_erase = []
+        ja_no_for = set()  # elementos do FOR que caem na faixa de notas não são recopiados
         while True:
             pos = it_g.GetElementReadPosition()
             if pos:
+                nome_g = it_g.elementName
+                if nome_g in ("Linha", "Texto", "Circulo", "Polyline"):
+                    g = _geom_elemento(it_g, nome_g)
+                    if g is not None:
+                        ja_no_for.add((nome_g, it_g.level, _cor_crua(dwg_geo, pos), g))
                 txt = getattr(it_g, "text", "")
-                if any(k in txt for k in ["Planta PISO", "Escala 1:50", "00-PISO", "01-PISO", "02-PISO", "03-PISO"]) and it_g.x1 < 11000 and it_g.y1 >= -2450:
+                xr, yr = it_g.x1 + dx, it_g.y1 + dy
+                if any(k in txt for k in ["Planta PISO", "Escala 1:50", "00-PISO", "01-PISO", "02-PISO", "03-PISO"]) and xr < 11000 + ox and yr >= -2450 + oy:
                     to_erase.append(pos)
-                elif 8600 <= it_g.x1 <= 9250 and -3360 <= it_g.y1 <= -3200:
+                elif 8600 + ox <= xr <= 9250 + ox and -3360 + oy <= yr <= -3200 + oy:
                     to_erase.append(pos)
             if not it_g.Next():
                 break
@@ -172,24 +346,25 @@ class CAGeometryBuilder:
         for p in reversed(to_erase):
             dwg_geo.edit.Erase(p)
 
-        # 5. Inserir elementos de prancha
+        # 5. Inserir elementos de prancha, transladados para as coordenadas do FOR
         if moldura_elems:
             dwg_geo.draw.level = 100
             for m in moldura_elems:
                 dwg_geo.draw.color = m[1]
                 dwg_geo.draw.style = m[2]
                 if m[0] == "Linha":
-                    dwg_geo.draw.Line(m[3], m[4], m[5], m[6])
+                    dwg_geo.draw.Line(m[3] - dx, m[4] - dy, m[5] - dx, m[6] - dy)
                 elif m[0] == "Texto":
-                    dwg_geo.draw.Text(m[3], m[4], m[5], m[6], m[7])
+                    dwg_geo.draw.Text(m[3] - dx, m[4] - dy, m[5], m[6], m[7])
 
         if title_elems:
             for t in title_elems:
                 dwg_geo.draw.level = t[1]
                 dwg_geo.draw.color = t[2]
                 dwg_geo.draw.style = t[3]
-                dwg_geo.draw.Text(t[4], t[5], t[6], t[7], t[8])
+                dwg_geo.draw.Text(t[4] - dx, t[5] - dy, t[6], t[7], t[8])
 
+        notes_elems = [n for n in notes_elems if n.get("chave") not in ja_no_for]
         if notes_elems:
             for n in notes_elems:
                 dwg_geo.draw.level = n["level"]
@@ -197,16 +372,16 @@ class CAGeometryBuilder:
                 dwg_geo.draw.style = n["style"]
                 if n["name"] == "Linha":
                     x1, y1, x2, y2 = n["coords"]
-                    dwg_geo.draw.Line(x1, y1, x2, y2)
+                    dwg_geo.draw.Line(x1 - dx, y1 - dy, x2 - dx, y2 - dy)
                 elif n["name"] == "Texto":
                     x, y, h, ang, txt = n["coords"]
-                    dwg_geo.draw.Text(x, y, h, ang, txt)
+                    dwg_geo.draw.Text(x - dx, y - dy, h, ang, txt)
                 elif n["name"] == "Circulo":
                     xc, yc, r = n["coords"]
-                    dwg_geo.draw.Circle(xc, yc, r)
+                    dwg_geo.draw.Circle(xc - dx, yc - dy, r)
                 elif n["name"] == "Polyline":
                     dwg_geo.draw.PolyStart()
-                    dwg_geo.draw.PolyEnterXY([list(p) for p in n["pts"]])
+                    dwg_geo.draw.PolyEnterXY([[p[0] - dx, p[1] - dy] for p in n["pts"]])
                     dwg_geo.draw.Polyline()
                 elif n["name"] == "Bloco":
                     bname, bx, by, escx, escy, bang = n["block"]
@@ -230,14 +405,26 @@ class CAGeometryBuilder:
         vigas_labels = []
         dim_labels = []
         form_lines = []
+        ext_moldura = [1e18, 1e18, -1e18, -1e18]
+        ext_estrutura = [1e18, 1e18, -1e18, -1e18]
+
+        def _estende(e, x, y):
+            e[0] = min(e[0], x); e[1] = min(e[1], y); e[2] = max(e[2], x); e[3] = max(e[3], y)
 
         while True:
             if it_chk.GetElementReadPosition():
                 tot_elems += 1
                 lvl = it_chk.level
                 lvls_cnt[lvl] = lvls_cnt.get(lvl, 0) + 1
+                if it_chk.elementName == "Linha":
+                    if lvl == 100:
+                        _estende(ext_moldura, it_chk.x1, it_chk.y1)
+                        _estende(ext_moldura, it_chk.x2, it_chk.y2)
+                    elif lvl == 235:
+                        _estende(ext_estrutura, it_chk.x1, it_chk.y1)
+                        _estende(ext_estrutura, it_chk.x2, it_chk.y2)
 
-                if it_chk.y1 < -2350 and lvl != 100:
+                if it_chk.y1 + dy < Y_ESTRUTURA + oy and lvl != 100:
                     if it_chk.elementName == "Linha":
                         p1 = (round(it_chk.x1, 1), round(it_chk.y1, 1))
                         p2 = (round(it_chk.x2, 1), round(it_chk.y2, 1))
@@ -253,15 +440,26 @@ class CAGeometryBuilder:
 
         c_lines = Counter(form_lines)
         dups_lines = [k for k, v in c_lines.items() if v > 1]
+        tem_moldura = ext_moldura[0] < ext_moldura[2]
+        estrutura_na_moldura = (
+            tem_moldura and ext_estrutura[0] < ext_estrutura[2]
+            and ext_moldura[0] <= ext_estrutura[0] and ext_estrutura[2] <= ext_moldura[2]
+            and ext_moldura[1] <= ext_estrutura[1] and ext_estrutura[3] <= ext_moldura[3]
+        )
 
         return {
             "status": "sucesso",
             "sucesso": True,
             "caminho_geo": caminho_geo,
             "caminho_for": caminho_for,
+            "caminho_referencia": caminho_ref,
             "backup_criado": bkp_path if backup_criado else None,
             "escala": escala,
+            "deslocamento_prancha": {"dx": -dx, "dy": -dy, "pontos_casados": pontos_casados},
             "auditoria": {
+                "estrutura_dentro_da_moldura": estrutura_na_moldura,
+                "extensao_moldura": [round(v, 1) for v in ext_moldura] if tem_moldura else None,
+                "extensao_estrutura": [round(v, 1) for v in ext_estrutura],
                 "total_elementos": tot_elems,
                 "niveis": lvls_cnt,
                 "total_vigas": len(vigas_labels),
