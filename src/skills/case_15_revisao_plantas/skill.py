@@ -97,6 +97,7 @@ class RevisaoPlantasSkill(BaseSkill):
         aprovado: bool = False,
         forcar: bool = False,
         caminho_edificio: str = "",
+        variaveis: Optional[Dict[str, str]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         acao = (acao or "listar").lower().strip()
@@ -123,7 +124,7 @@ class RevisaoPlantasSkill(BaseSkill):
             if acao == "conferir":
                 return self._conferir(planta, regras, avisos_resolucao)
             if acao == "preencher":
-                return self._preencher(caminho_ed, planta, regras, simular, aprovado, avisos_resolucao)
+                return self._preencher(caminho_ed, planta, regras, simular, aprovado, avisos_resolucao, variaveis)
             if acao == "plotar":
                 return self._plotar(caminho_ed, planta, regras, simular, aprovado, forcar, avisos_resolucao)
             return self._erro(f"Ação '{acao}' desconhecida. Use 'listar', 'emitir', 'preencher', 'plotar' ou 'conferir'.")
@@ -505,13 +506,15 @@ class RevisaoPlantasSkill(BaseSkill):
     # Preencher carimbo (<ID>_CR.DWG), como o botão "Preencher" do Editor de Plantas
     # ======================================================================
     def _preencher(self, caminho_ed: str, pl: PlantaCPL, regras: RegrasNomenclatura,
-                   simular: bool, aprovado: bool, avisos: List[str]) -> Dict[str, Any]:
+                   simular: bool, aprovado: bool, avisos: List[str],
+                   variaveis: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         from src.skills.case_15_revisao_plantas import carimbo as cb
 
         destino = next((d.caminho_absoluto(pl.pasta) for d in pl.desenhos() if d.tipo == TIPO_CARIMBO),
                        os.path.join(pl.pasta, f"{pl.id}_CR.DWG"))
         pasta_tmp = os.path.join(tempfile.gettempdir(), "AUTQS_revisoes")
-        gerado = cb.preencher_carimbo(pl, regras, caminho_ed, os.path.join(pasta_tmp, os.path.basename(destino)))
+        gerado = cb.preencher_carimbo(pl, regras, caminho_ed, os.path.join(pasta_tmp, os.path.basename(destino)),
+                                      sobrescrever=variaveis)
 
         anteriores: Dict[str, str] = {}
         if os.path.exists(destino):

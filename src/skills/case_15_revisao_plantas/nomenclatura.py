@@ -3,7 +3,9 @@ Regras de nomenclatura de pranchas do TQS (NMCARQ.DAT) e leitura das variáveis
 gravadas pela plotagem do Editor de Plantas (<ID>-Rnn.TXT).
 
 ID de prancha observado no TQS: projeto-agente-fase-nº-pavimento-elemento,
-ex.: 054-EST-PB-0601-TP-1FIA. A revisão é anexada como <prefixo><nn> (ex.: -R04).
+ex.: 054-EST-PB-0601-TP-1FIA, ou projeto_fase_agente_nº_pavimento_elemento,
+ex.: 055_PB_EST_101_TER_FOR (separador "-" ou "_"). A revisão é anexada como
+<prefixo><nn> (ex.: -R04).
 """
 import os
 import re
@@ -78,6 +80,7 @@ class IdPrancha:
     id: str
     tokens: List[str]
     indice_fase: int
+    separador: str = "-"
 
     @property
     def fase(self) -> str:
@@ -85,7 +88,11 @@ class IdPrancha:
 
     @property
     def numero(self) -> str:
-        """Número da prancha (token logo após a fase, ex.: '0601')."""
+        """Número da prancha: primeiro token numérico após a fase (ex.: '0601', '101');
+        sem token numérico, o token logo após a fase."""
+        for tok in self.tokens[self.indice_fase + 1:]:
+            if tok.isdigit():
+                return tok
         if self.indice_fase + 1 < len(self.tokens):
             return self.tokens[self.indice_fase + 1]
         return ""
@@ -93,16 +100,17 @@ class IdPrancha:
     def com_fase(self, nova_fase: str) -> str:
         novos = list(self.tokens)
         novos[self.indice_fase] = nova_fase.upper()
-        return "-".join(novos)
+        return self.separador.join(novos)
 
 
 def decompor_id(id_prancha: str, regras: RegrasNomenclatura) -> IdPrancha:
     """Separa o ID da prancha em tokens e localiza o código da fase."""
-    tokens = id_prancha.split("-")
     codigos = {c.upper() for c in regras.fases}
-    for i, tok in enumerate(tokens[1:], start=1):
-        if tok.upper() in codigos:
-            return IdPrancha(id=id_prancha, tokens=tokens, indice_fase=i)
+    for separador in ("-", "_"):
+        tokens = id_prancha.split(separador)
+        for i, tok in enumerate(tokens[1:], start=1):
+            if tok.upper() in codigos:
+                return IdPrancha(id=id_prancha, tokens=tokens, indice_fase=i, separador=separador)
     raise ErroNomenclatura(
         f"Não encontrei o código de fase ({', '.join(sorted(codigos))}) no ID da prancha '{id_prancha}'."
     )

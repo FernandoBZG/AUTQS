@@ -226,6 +226,10 @@ class TestNomenclatura(BaseTemp):
             trocar_fase(ID, "XX", regras)
         with self.assertRaises(ErroNomenclatura):
             decompor_id("SEM-FASE-AQUI", regras)
+        # padrão com "_" (ex.: 055): fase antes do agente, número numérico após a fase
+        idp = decompor_id("055_EP_EST_101_TER_FOR", regras)
+        self.assertEqual((idp.fase, idp.numero), ("EP", "101"))
+        self.assertEqual(trocar_fase("055_EP_EST_101_TER_FOR", "PB", regras), "055_PB_EST_101_TER_FOR")
 
     def test_fase_esperada(self):
         regras = ler_nmcarq(self.ed)

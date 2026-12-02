@@ -191,7 +191,30 @@ def _caminho_carimbo(pl: PlantaCPL) -> Optional[str]:
     return None
 
 
-def montar_valores(pl: PlantaCPL, regras: RegrasNomenclatura, variaveis: List[VariavelMoldura]) -> Dict[str, str]:
+def _fase_do_carimbo(pl: PlantaCPL, regras: RegrasNomenclatura, atual: str) -> str:
+    """
+    _FASE coerente com a fase do ID: na prancha recém-criada por troca de fase o carimbo
+    copiado traz o nome da fase antiga (ex.: ESTUDO PRELIMINAR numa prancha PB). Se o valor
+    atual está vazio ou é o nome de outra fase, devolve o nome esperado da fase do ID.
+    """
+    from src.skills.case_15_revisao_plantas.nomenclatura import nome_fase_esperado
+    try:
+        fase = decompor_id(pl.id, regras).fase.upper()
+    except ErroNomenclatura:
+        return atual
+    norm = lambda t: " ".join((t or "").split()).upper()
+    outras = set()
+    for codigo, nome in regras.fases.items():
+        if codigo.upper() != fase:
+            outras |= {norm(nome), norm(nome_fase_esperado(pl.pasta, codigo, regras))}
+    if not norm(atual) or norm(atual) in outras:
+        return nome_fase_esperado(pl.pasta, fase, regras)
+    return atual
+
+
+def montar_valores(pl: PlantaCPL, regras: RegrasNomenclatura, variaveis: List[VariavelMoldura],
+                   sobrescrever: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """`sobrescrever`: valores dados pelo usuário (ex.: {"_DISCIPLINA": "GEOMETRIA"}), aplicados por último."""
     valores: Dict[str, str] = {}
 
     # 1) Último TXT de plotagem desta prancha (fallback para o que não estiver no carimbo)
@@ -228,15 +251,19 @@ def montar_valores(pl: PlantaCPL, regras: RegrasNomenclatura, variaveis: List[Va
     titulos = titulos_dos_desenhos(pl)
     if titulos:
         valores[VAR_PECASDET] = titulos
+    if any(v.nome == "_FASE" for v in variaveis):
+        valores["_FASE"] = _fase_do_carimbo(pl, regras, valores.get("_FASE", ""))
+    for nome, valor in (sobrescrever or {}).items():
+        valores[nome.lstrip("%").upper()] = str(valor)
     return valores
 
 
 def preencher_carimbo(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edificio: str,
-                      destino: str) -> Dict[str, object]:
+                      destino: str, sobrescrever: Optional[Dict[str, str]] = None) -> Dict[str, object]:
     """Gera o carimbo preenchido em `destino` a partir da moldura do formato da prancha."""
     moldura = caminho_moldura(caminho_edificio, pl.formato_folha)
     variaveis = ler_variaveis_moldura(moldura)
-    valores = montar_valores(pl, regras, variaveis)
+    valores = montar_valores(pl, regras, variaveis, sobrescrever)
 
     os.makedirs(os.path.dirname(destino) or ".", exist_ok=True)
     shutil.copy2(moldura, destino)

@@ -138,6 +138,15 @@ def _textos_pdf(caminho: str) -> List[Dict[str, Any]]:
         return [{"pagina_cm": (pg.rect.width / CM, pg.rect.height / CM)}] + spans
 
 
+# Fora do Editor de Plantas o NCVRPLD.EXE ignora o prefixo de revisão do NMCARQ.DAT do edifício
+# e grava sempre <ID>-Rnn (validado no 055 CA, que usa "_R": o editor grava _R00, o motor -R00).
+PREFIXO_REVISAO_MOTOR = "-R"
+
+
+def nome_saida_motor(id_prancha: str, numero: int, regras: RegrasNomenclatura) -> str:
+    return f"{id_prancha}{PREFIXO_REVISAO_MOTOR}{numero:0{regras.digitos_revisao}d}"
+
+
 def verificar_pdf(pdf: str, pl: PlantaCPL, regras: RegrasNomenclatura, numero: int) -> List[Dict[str, Any]]:
     """Checagens do PDF plotado: carimbo de plotagem, tamanho da folha, variáveis e tabela de revisões."""
     try:
@@ -155,8 +164,15 @@ def verificar_pdf(pdf: str, pl: PlantaCPL, regras: RegrasNomenclatura, numero: i
         checagens.append({"item": item, "ok": bool(ok), "detalhe": detalhe})
 
     nome = regras.nome_arquivo_revisao(pl.id, numero)
+    nome_motor = nome_saida_motor(pl.id, numero, regras)
     carimbo_plot = next((t for t in textos if ".PLT" in t.upper()), "")
-    checar("Carimbo de plotagem", f"{nome}.PLT".upper() in carimbo_plot.upper(), carimbo_plot or "(não encontrado)")
+    if f"{nome}.PLT".upper() in carimbo_plot.upper():
+        checar("Carimbo de plotagem", True, carimbo_plot)
+    elif nome_motor != nome and f"{nome_motor}.PLT".upper() in carimbo_plot.upper():
+        checar("Carimbo de plotagem", True, f"{carimbo_plot} (fora do Editor de Plantas o motor usa o prefixo "
+               f"'{PREFIXO_REVISAO_MOTOR}' em vez de '{regras.prefixo_revisao}')")
+    else:
+        checar("Carimbo de plotagem", False, carimbo_plot or "(não encontrado)")
     folha = _dimensoes_folha(pl)
     if folha:
         ok = all(abs(a - b) <= TOLERANCIA_PAGINA_CM for a, b in zip(pagina, folha))
@@ -168,6 +184,33 @@ def verificar_pdf(pdf: str, pl: PlantaCPL, regras: RegrasNomenclatura, numero: i
            f"{len(pl.revisoes)} linha(s) no PDF" if not faltam else
            "faltam: " + ", ".join(regras.rotulo_revisao(r.numero) for r in faltam))
     return checagens
+
+
+def verificar_janelas(pl: PlantaCPL) -> Dict[str, Any]:
+    """
+    Cada desenho da prancha cai dentro da folha: o título do desenho (nível 222), levado para a
+    folha pela janela do .CPL, precisa estar dentro do formato. Pega o caso em que o desenho mudou
+    de origem depois de entrar na prancha e a plotagem sai só com moldura e carimbo.
+    """
+    from src.skills.case_15_revisao_plantas import carimbo as cb
+    folha = _dimensoes_folha(pl)
+    if not folha:
+        return {"item": "Desenhos dentro da folha", "ok": True, "detalhe": "formato da folha não identificado"}
+    fora, conferidos = [], 0
+    for d in pl.desenhos_conteudo():
+        caminho = d.caminho_absoluto(pl.pasta)
+        if not os.path.isfile(caminho):
+            continue
+        titulos = [t for t in cb._ler_textos(caminho) if t[5] == cb.NIVEL_TITULO_DESENHO and t[7].strip()]
+        if not titulos:
+            continue
+        conferidos += 1
+        x, y = d.para_folha(titulos[0][1], titulos[0][2])
+        if not (0 <= x <= folha[0] and 0 <= y <= folha[1]):
+            fora.append(f"{os.path.basename(caminho)} (título em {x:.0f}, {y:.0f} cm)")
+    return {"item": "Desenhos dentro da folha", "ok": not fora,
+            "detalhe": ("fora da janela do .CPL: " + "; ".join(fora)) if fora else
+                       f"{conferidos} desenho(s) com título dentro da folha"}
 
 
 def verificar_dxf(dxf: str) -> Dict[str, Any]:
@@ -200,6 +243,9 @@ def plotar_prancha(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edificio: 
         extensoes = (".PLT", ".PLW") if formato == "PLW" else ("." + formato,)
         for ext in extensoes:
             saida = os.path.join(montagem["pasta_plantas"], nome + ext)
+            do_motor = os.path.join(montagem["pasta_plantas"], nome_saida_motor(pl.id, numero, regras) + ext)
+            if status.upper() == "OK" and not os.path.isfile(saida) and os.path.isfile(do_motor):
+                os.replace(do_motor, saida)   # prefixo do edifício (ex.: _R00) no lugar do -R00 do motor
             if status.upper() != "OK" or not os.path.isfile(saida):
                 gerados = [f for f in os.listdir(montagem["pasta_plantas"]) if f.upper().endswith(ext)]
                 raise ErroPlotagem(f"O motor de plotagem do TQS não gerou {nome}{ext} (status: {status or 'vazio'}; "
@@ -207,6 +253,7 @@ def plotar_prancha(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edificio: 
             arquivos[ext] = saida
     pdf = arquivos[".PDF"]
     checagens = verificar_pdf(pdf, pl, regras, numero)
+    checagens.append(verificar_janelas(pl))
     if ".DXF" in arquivos:
         checagens.append(verificar_dxf(arquivos[".DXF"]))
     return {"pdf": pdf, "arquivos": arquivos, "nome_saida": nome, "numero": numero, "checagens": checagens,

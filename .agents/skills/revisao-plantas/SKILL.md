@@ -46,6 +46,15 @@ completo sem abrir o TQS: registra a revisão no `.CPL`, preenche o carimbo e pl
    - Validado na R05 da `054-EST-PB-0601-TP-1FIA`: PDF idêntico ao do Editor de Plantas a
      1200 dpi; só muda a hora do carimbo de plotagem.
    - O motor não gera o `.TXT` de variáveis: a conferência usa o conteúdo do PDF.
+   - Fora do editor o motor ignora o prefixo de revisão do `NMCARQ.DAT` e grava `-Rnn`: a skill
+     renomeia para o prefixo do edifício (ex.: `_R00` no 055); só o texto miúdo do carimbo de
+     plotagem (`...-R00.PLT`) fica com `-R`.
+   - Checagem "Desenhos dentro da folha": o título (nível 222) de cada desenho, levado pela janela
+     do `.CPL`, tem de cair na folha. Pega desenho que mudou de origem depois de entrar na prancha
+     (plotagem sairia só com moldura e carimbo).
+   - `acao="preencher"` aceita `variaveis={"_DISCIPLINA": "GEOMETRIA"}` para sobrescrever valores;
+     `_FASE` sai automático pela fase do ID quando o carimbo copiado traz o nome de outra fase.
+   - IDs com separador `-` (054-EST-PB-0601-...) ou `_` (055_PB_EST_101_...) são aceitos.
    - O `-Rnn.DXF` gerado é a base da descrição sugerida na revisão seguinte (contra os desenhos
      inalterados dá "REEMISSÃO SEM ALTERAÇÕES").
 5. **Conferir** (`acao="conferir"`): confere o `<ID>-Rnn.PDF` e, se houver, o `<ID>-Rnn.TXT`
