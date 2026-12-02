@@ -8,6 +8,7 @@ from src.skills.case_06_analise_vigas.beam_analyzer import (
     AuditoriaVigasResultado,
 )
 from src.agent.tools import ToolsRegistry
+from src.skills.case_06_analise_vigas import secao
 
 
 class TestAnaliseVigas(unittest.TestCase):
@@ -221,6 +222,119 @@ class TestAnaliseVigas(unittest.TestCase):
         self.assertTrue(any("flecha excessiva" in f.lower() for f in diag.falhas))
         self.assertIsNotNone(diag.sugestao_correcao)
         self.assertIn("altura", diag.sugestao_correcao.lower())
+
+
+BLOCO_VAO = """Vao= 1  /L=  4.17 /B= 0.19 /H=  0.50  /BCs= 0.00 /BCi= 0.00 /TpS=  1 /Esp.LS= 0.00
+FLEXAO-| E S Q U E R D A                         | M E I O   D O    V A O                     | D I R E I T A
+       | M.[-] =      3.6 tf* m                  | M.[+] Max=      1.7 tf* m - Abcis.= 211    | M.[-] =      2.2  tf* m
+[tf,cm]| As =   2.61  -SRAS-   [  3 B 12.5mm]    | AsL=   0.00   ------     Flecha=  0.4      | As =   1.60  -SRAS- [  2 B 10.0mm]
+       | AsL=   0.00  ------       x/d  =0.09    | As =   1.43   -SRAS-  [  2 B 10.0mm ]      | AsL=   0.00  ------     x/d  =0.05
+       |                           x/dMx=0.45    | Arm.Lat.=[2 X -- B --- mm] - LN=  2.1      |                         x/dMx=0.45
+       |                             CG=  3.6    |                         Fle.Adm.= 1.4      |                           CG=  3.5
+[cm2  ]| Asmn,sup=   1.4                         | Asmn,inf =  1.4                            | Asmn,sup=   1.4
+
+CISALHAMENTO-  Xi    Xf    Vsd   VRd2
+"""
+
+
+def _vao_relger(mk_neg, mk_pos, bw=19.0, h=50.0, comp=4.0, vsd=5.0, vrd2=44.0, flecha=0.5, adm=1.6):
+    return {
+        "vao_id": "1", "comp_m": comp, "bw_cm": bw, "h_cm": h,
+        "flecha_cm": flecha, "flecha_adm_cm": adm,
+        "flecha_ratio": flecha / adm, "relacao_l_f": comp * 100 / flecha,
+        "eh_flecha_excessiva": flecha > adm,
+        "flexao": [
+            {"apoio": "esq", "sinal": "-", "mk_tfm": mk_neg, "as_cm2": 2.0, "tipo": "SRAS", "asl_cm2": 0.0,
+             "xd": 0.0, "xd_max": 0.45, "cg_cm": 4.0, "asmin_cm2": 1.4},
+            {"apoio": "vao", "sinal": "+", "mk_tfm": mk_pos, "as_cm2": 2.0, "tipo": "SRAS", "asl_cm2": 0.0,
+             "xd": 0.0, "xd_max": 0.0, "cg_cm": 4.0, "asmin_cm2": 1.4},
+        ],
+    }
+
+
+class TestSecaoVigas(unittest.TestCase):
+    def setUp(self):
+        self.analyzer = TQSBeamAnalyzer("054")
+
+    def _viga(self, vao_relger, vsd=5.0, vrd2=44.0):
+        v_estrib = {"num": 1, "nome": "V1", "vaos": [{
+            "vao_id": "1", "comp_m": vao_relger["comp_m"], "bw_cm": vao_relger["bw_cm"], "h_cm": vao_relger["h_cm"],
+            "vsd_max": vsd, "vrd2": vrd2, "biela_ratio": vsd / vrd2, "bitola_estribo": 5.0,
+            "espacamento_estribo": 15.0, "ramos_estribo": 2, "eh_biela_excedida": False,
+            "eh_bitola_invalida": False, "eh_vao_curto_espurio": False}]}
+        v_relger = {"num": 1, "nome": "V1", "vaos": [vao_relger], "m_neg_max": 0, "m_pos_max": 0,
+                    "as_max": 2.0, "detalhes_barras": ""}
+        return self.analyzer._consolidar_viga(1, v_estrib, v_relger, 300.0)
+
+    def test_parse_flexao_vao(self):
+        sec = TQSBeamAnalyzer._parse_flexao_vao(BLOCO_VAO)
+        self.assertEqual([s["apoio"] for s in sec], ["esq", "vao", "dir"])
+        self.assertEqual(sec[0]["mk_tfm"], 3.6)
+        self.assertEqual(sec[1]["mk_tfm"], 1.7)
+        self.assertEqual(sec[2]["mk_tfm"], 2.2)
+        self.assertEqual(sec[0]["as_cm2"], 2.61)
+        self.assertEqual(sec[0]["tipo"], "SRAS")
+        self.assertEqual(sec[0]["cg_cm"], 3.6)
+        self.assertEqual(sec[0]["xd_max"], 0.45)
+        self.assertEqual(sec[1]["as_cm2"], 1.43)
+        self.assertEqual(sec[2]["asmin_cm2"], 1.4)
+
+    def test_x_sobre_d_confere_com_tqs(self):
+        # V1 do RELGER: Mk=3,6 tf.m, 19x50, CG=3,6 -> TQS informa x/d = 0,09
+        xi = secao.x_sobre_d(1.4 * 3.6e5, 19.0, 50.0 - 3.6, 300.0 / 1.4)
+        self.assertAlmostEqual(xi, 0.09, places=2)
+
+    def test_secao_adequada(self):
+        d = self._viga(_vao_relger(6.0, 8.0))
+        self.assertEqual(d.classificacao_secao, "ADEQUADA")
+        self.assertEqual(d.secoes_sugeridas, [])
+
+    def test_secao_hiperdimensionada_sugere_reduzir_altura(self):
+        d = self._viga(_vao_relger(1.0, 1.0, h=60.0, flecha=0.2, adm=1.6))
+        self.assertEqual(d.classificacao_secao, "HIPERDIMENSIONADA")
+        self.assertTrue(d.secoes_sugeridas)
+        op = d.secoes_sugeridas[0]
+        self.assertLess(op["h_cm"], 60.0)
+        self.assertEqual(op["bw_cm"], 19.0)
+        self.assertLessEqual(op["util_flecha"], secao.FLECHA_ALVO)
+        self.assertLessEqual(op["xd_max"], secao.XD_ALVO)
+        self.assertIn("economia", d.sugestao_correcao.lower())
+
+    def test_secao_subdimensionada_flexao_sugere_nova_secao(self):
+        d = self._viga(_vao_relger(2.0, 22.0, flecha=0.5))
+        self.assertEqual(d.classificacao_secao, "SUBDIMENSIONADA")
+        self.assertGreater(d.util_flexao, 1.0)
+        self.assertEqual(d.status, "ALERTA")
+        self.assertTrue(d.secoes_sugeridas)
+        for op in d.secoes_sugeridas:
+            self.assertLessEqual(op["xd_max"], secao.XD_ALVO)
+        self.assertIn("nova secao", d.sugestao_correcao.lower())
+
+    def test_subdimensionada_por_flecha(self):
+        d = self._viga(_vao_relger(4.0, 5.0, comp=6.0, flecha=3.5, adm=2.4))
+        self.assertEqual(d.classificacao_secao, "SUBDIMENSIONADA")
+        self.assertTrue(d.tem_flecha_excessiva)
+        self.assertTrue(d.secoes_sugeridas)
+        self.assertLessEqual(d.secoes_sugeridas[0]["util_flecha"], secao.FLECHA_ALVO)
+        self.assertIn("L/f", d.resumo_flecha)
+
+    def test_sem_solucao_dentro_dos_limites(self):
+        d = self._viga(_vao_relger(2.0, 120.0, comp=2.0), vsd=90.0, vrd2=44.0)
+        self.assertEqual(d.classificacao_secao, "SUBDIMENSIONADA")
+        self.assertEqual(d.secoes_sugeridas, [])
+        self.assertIn("nenhuma secao", d.sugestao_correcao.lower())
+
+    def test_resumo_lista_sub_e_hiper(self):
+        sub = self._viga(_vao_relger(2.0, 22.0))
+        hip = self._viga(_vao_relger(1.0, 1.0, h=60.0, flecha=0.2))
+        hip.nome = "V2"
+        res = AuditoriaVigasResultado("054", "TERREO", "x", vigas=[sub, hip])
+        txt = res.para_resumo_executivo()
+        self.assertIn("Analise de Secao: 1 subdimensionadas", txt)
+        self.assertIn("HIPER [V2]", txt)
+        self.assertIn("Nova secao", txt)
+        self.assertIn("Flechas", txt)
+        self.assertIn("Secao: SUBDIMENSIONADA", res.para_tabela_terminal())
 
 
 if __name__ == "__main__":

@@ -5,9 +5,58 @@ from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple, Any
 
 from src.tqs_adapter.building_reader import TQSBuildingReader
+from src.skills.case_04_otimizacao_pilares import analise_secao
 
 # Usado só quando o INICIA.LST não informa o pé-direito do lance.
 COMPRIMENTO_LANCE_PADRAO_M = 3.0
+
+
+def _numeros(texto: str) -> Optional[List[float]]:
+    """Todos os tokens de um campo da tabela como float, ou None se o campo vazio/tiver texto."""
+    tokens = texto.split()
+    if not tokens:
+        return None
+    try:
+        return [float(t) for t in tokens]
+    except ValueError:
+        return None
+
+
+def ler_partepl(caminho: str) -> Dict[Tuple[str, int], List[Tuple[float, float, float, int]]]:
+    """
+    Lê PILAR/NNNN/PARTEPL.LST: para cada (pilar, lance), os casos (FdzT, MdxT, MdyT, COMB) da
+    tabela de esforços finais de cálculo para dimensionamento APÓS a envoltória.
+    """
+    if not os.path.exists(caminho):
+        return {}
+    with open(caminho, "r", encoding="latin1", errors="replace") as f:
+        texto = f.read()
+    saida: Dict[Tuple[str, int], List[Tuple[float, float, float, int]]] = {}
+    cabecalhos = list(re.finditer(r"PILAR:\s*(\S+)\s+NUM:\s*\d+\s*\n\s*LANCE:\s*(\d+)", texto))
+    for k, m in enumerate(cabecalhos):
+        fim = cabecalhos[k + 1].start() if k + 1 < len(cabecalhos) else len(texto)
+        bloco = texto[m.end():fim]
+        ini = bloco.find("PARA DIMENSIONAMENTO AP")
+        if ini < 0:
+            continue
+        fim_tab = bloco.find("VALORES", ini)
+        tabela = bloco[ini:fim_tab if fim_tab > 0 else len(bloco)]
+        col: Dict[str, List[float]] = {"FdzT": [], "MdxT": [], "MdyT": []}
+        combs: List[int] = []
+        for linha in tabela.split("\n"):
+            partes = linha.split()
+            if not partes:
+                continue
+            if partes[0] in col:
+                col[partes[0]].extend(_numeros(" ".join(partes[1:])) or [])
+            elif partes[0] == "COMB":
+                combs.extend(int(c) for c in re.findall(r"\(\s*(\d+)\s*\)", linha))
+        n = len(col["FdzT"])
+        if n and len(col["MdxT"]) == n and len(col["MdyT"]) == n:
+            if len(combs) != n:
+                combs = [-1] * n
+            saida[(m.group(1), int(m.group(2)))] = list(zip(col["FdzT"], col["MdxT"], col["MdyT"], combs))
+    return saida
 
 
 @dataclass
@@ -50,6 +99,29 @@ class LanceAnalise:
     economia_aco_kg: float = 0.0
     economia_concreto_m3: float = 0.0
     pe_direito_m: Optional[float] = None  # PD do lance em PILAR/INICIA.LST
+
+    # Layout de barras e critérios do TQS (LISPIL.LST)
+    nb_h: Optional[int] = None   # barras em cada face de dimensão h (com cantos)
+    nb_b: Optional[int] = None   # barras intermediárias em cada face de dimensão b
+    as_min_pct: Optional[float] = None
+    as_max_pct: Optional[float] = None
+
+    # Pilar-parede e lance esbelto (método geral): o LISPIL não traz esforços; vêm do
+    # PILAR/NNNN/PARTEPL.LST como (FdzT, MdxT, MdyT, COMB) de todos os casos após a envoltória.
+    # COMB 0 = pontos da envoltória de momento mínimo. analise_secao escolhe o caso governante.
+    casos_esforcos: List[Tuple[float, float, float, int]] = field(default_factory=list)
+    fonte_esforcos: Optional[str] = None     # 'LISPIL' ou 'PARTEPL'
+    comb_governante: Optional[int] = None
+
+    # Análise de seção (esforços x capacidade), ver analise_secao.py
+    classificacao_secao: str = "SEM_DADOS"  # SUBDIMENSIONADA, NO_LIMITE, ADEQUADA, HIPERDIMENSIONADA
+    util_interacao: Optional[float] = None   # Mxd/MRx + Myd/MRy com a armadura efetiva (<= 1 atende)
+    as_nec_modelo_cm2: Optional[float] = None
+    taxa_nec_pct: Optional[float] = None
+    governa_minima: bool = False             # armadura mínima governa (capacidade sobrando)
+    motivos_secao: List[str] = field(default_factory=list)
+    secoes_sugeridas: List[Dict[str, Any]] = field(default_factory=list)
+    resumo_esbeltez: str = ""
 
     @property
     def comprimento_m(self) -> float:
@@ -99,6 +171,46 @@ class EdificioPilaresResumo:
     todos_pilares: Dict[str, PilarAnalise] = field(default_factory=dict)
     sugestoes_prioritarias: List[Dict[str, Any]] = field(default_factory=list)
 
+    @property
+    def todos_lances(self) -> List["LanceAnalise"]:
+        return [l for p in self.todos_pilares.values() for l in p.lances]
+
+    def contagem_secao(self) -> Dict[str, int]:
+        """Lances por classificacao de secao (esforcos x capacidade)."""
+        contagem: Dict[str, int] = {}
+        for l in self.todos_lances:
+            contagem[l.classificacao_secao] = contagem.get(l.classificacao_secao, 0) + 1
+        return contagem
+
+    def _linhas_analise_secao(self, limite: int = 8) -> List[str]:
+        cont = self.contagem_secao()
+        linhas = [
+            f"\nAnalise de Secao (esforcos x capacidade): {cont.get('SUBDIMENSIONADA', 0)} subdimensionados | "
+            f"{cont.get('NO_LIMITE', 0)} no limite | {cont.get('HIPERDIMENSIONADA', 0)} hiperdimensionados | "
+            f"{cont.get('ADEQUADA', 0)} adequados | {cont.get('SEM_DADOS', 0)} sem esforcos no LISPIL."
+        ]
+        for rotulo, classe in (("SUB", "SUBDIMENSIONADA"), ("LIMITE", "NO_LIMITE"), ("HIPER", "HIPERDIMENSIONADA")):
+            lista = [l for l in self.todos_lances if l.classificacao_secao == classe]
+            for l in lista[:limite]:
+                util = f" | N-M={l.util_interacao:.2f}" if l.util_interacao is not None else ""
+                linhas.append(
+                    f"  * {rotulo} [{l.pilar} L{l.lance} {l.pavimento}] {l.b_cm:.0f}x{l.h_cm:.0f} cm{util} | "
+                    f"{'; '.join(l.motivos_secao)}"
+                )
+                if l.secoes_sugeridas:
+                    titulo = "Secao possivel" if classe == "HIPERDIMENSIONADA" else "Nova secao"
+                    linhas.append(f"    -> {titulo}: {analise_secao.texto_opcoes(l.secoes_sugeridas)}")
+            if len(lista) > limite:
+                linhas.append(f"    ... e mais {len(lista) - limite} lances ({classe.lower()}).")
+        esb = sorted((l for l in self.todos_lances if l.lambda_max and l.lambda_max > analise_secao.LAMBDA_ESBELTO),
+                     key=lambda x: x.lambda_max, reverse=True)[:5]
+        if esb:
+            linhas.append("Esbeltez (maiores lambda):")
+            for l in esb:
+                linhas.append(f"  * [{l.pilar} L{l.lance}] {l.resumo_esbeltez}")
+        linhas.append("Obs.: secoes sugeridas sao estimativas (esforcos mantidos, modelo N-M simplificado); reprocessar no TQS.")
+        return linhas
+
     def para_dict(self) -> Dict[str, Any]:
         """Converte para dicionario serializavel em JSON."""
         return {
@@ -117,6 +229,11 @@ class EdificioPilaresResumo:
                 "peso_total_aco_kg": round(self.peso_total_aco_kg, 1),
                 "economia_potencial_aco_kg": round(self.economia_potencial_aco_kg, 1),
                 "economia_potencial_concreto_m3": round(self.economia_potencial_concreto_m3, 2),
+            },
+            "analise_secao": {
+                "contagem": self.contagem_secao(),
+                "lances": [asdict(l) for l in self.todos_lances
+                           if l.classificacao_secao in ("SUBDIMENSIONADA", "NO_LIMITE", "HIPERDIMENSIONADA")],
             },
             "lances_criticos": [asdict(l) for l in self.lances_nao_dimensionados],
             "lances_hiper_armados": [asdict(l) for l in self.lances_hiper_armados],
@@ -159,6 +276,8 @@ class EdificioPilaresResumo:
                 )
             if len(self.lances_superdimensionados) > 10:
                 linhas.append(f"   ... e mais {len(self.lances_superdimensionados) - 10} lances com capacidade subutilizada.")
+
+        linhas.extend(self._linhas_analise_secao())
 
         # Se for um filtro de pilar especifico, lista os lances do pilar
         if len(self.todos_pilares) == 1:
@@ -236,6 +355,8 @@ class EdificioPilaresResumo:
                 secao = f"{l.b_cm:.0f}x{l.h_cm:.0f}"
                 linhas.append(f"{l.pilar:<6} | {l.lance:<5} | {l.pavimento:<10} | {secao:<12} | {l.lambda_max:<10.1f} | {l.sugestao_otimizacao}")
 
+        linhas.extend(self._linhas_analise_secao(limite=15))
+
         if len(self.todos_pilares) == 1:
             p_nome = list(self.todos_pilares.keys())[0]
             linhas.append(f"\nDETALHAMENTO DO PILAR {p_nome}:")
@@ -302,6 +423,7 @@ class TQSColumnAnalyzer:
 
             # Classifica e gera diagnostico
             self._classificar_lance(lance)
+            analise_secao.analisar_lance(lance, largura_fixa=self.largura_fixa)
 
             if p_name not in pilares_agrupados:
                 m_num = re.search(r'\d+', p_name)
@@ -461,12 +583,61 @@ class TQSColumnAnalyzer:
         with open(caminho, "r", encoding="latin1", errors="replace") as f:
             conteudo = f.read()
 
+        self._num_pilar: Dict[str, int] = {}
         blocos = re.split(r"PILAR:\s*([A-Za-z0-9_]+)", conteudo)
         for i in range(1, len(blocos), 2):
             p_name = blocos[i].strip()
             texto_bloco = blocos[i + 1]
+            m_num = re.search(r"num\.\s*(\d+)", texto_bloco)
+            if m_num:
+                self._num_pilar[p_name] = int(m_num.group(1))
 
+            # Cada piso abre um grupo de linhas: a linha |L. n é a armação adotada e as demais são
+            # alternativas de bitola. Os esforços (LBDALM, LAMBDA | FNd, Mxd, Myd) ficam na PRIMEIRA
+            # linha do grupo, que nem sempre é a |L. n (quando a adotada não é a primeira opção).
+            ultimo_lance = None
+            esperando_criterio = False
+            grupo_lam: Optional[List[float]] = None
+            grupo_esf: Optional[List[float]] = None
+            lance_grupo: Optional[Tuple[str, int]] = None
             for linha in texto_bloco.split("\n"):
+                partes = linha.split("|")
+                if len(partes) >= 3 and re.search(r"\.{4,}", partes[1]):
+                    grupo_lam = grupo_esf = lance_grupo = None
+                    continue
+                if len(partes) >= 5 and not esperando_criterio:
+                    lam = _numeros(partes[2])
+                    esf = _numeros(partes[3])
+                    if grupo_lam is None and lam is not None and len(lam) == 2:
+                        grupo_lam = lam
+                    if grupo_esf is None and esf is not None and len(esf) == 3:
+                        grupo_esf = esf
+                if re.match(r"\|L\.\s*\d+", linha):
+                    lance_grupo = (p_name, int(re.match(r"\|L\.\s*(\d+)", linha).group(1)))
+                if lance_grupo in lances_map:
+                    lg = lances_map[lance_grupo]
+                    if grupo_lam is not None and lg.lambda_lim is None:
+                        lg.lambda_lim = grupo_lam[0]
+                    if grupo_esf is not None and lg.fnd_tf is None:
+                        lg.fnd_tf, lg.mxd_tf_cm, lg.myd_tf_cm = grupo_esf
+                        lg.fonte_esforcos = "LISPIL"
+
+                if linha.lstrip("| ").startswith("Cobrimento[cm]"):
+                    esperando_criterio = True
+                    continue
+                if esperando_criterio and linha.startswith("|"):
+                    esperando_criterio = False
+                    tokens = linha.strip("| \r\n").split()
+                    try:
+                        if ultimo_lance is not None and (p_name, ultimo_lance) in lances_map and len(tokens) >= 6:
+                            lances_map[(p_name, ultimo_lance)].as_max_pct = float(tokens[4])
+                            lances_map[(p_name, ultimo_lance)].as_min_pct = float(tokens[5])
+                    except ValueError:
+                        pass
+                    continue
+                m_lance = re.match(r"\|L\.\s*(\d+)", linha)
+                if m_lance:
+                    ultimo_lance = int(m_lance.group(1))
                 if not linha.startswith("|L."):
                     continue
 
@@ -477,38 +648,44 @@ class TQSColumnAnalyzer:
                         lances_map[(p_name, lance_idx)].status = "NAO_DIMENSIONADO"
                     continue
 
-                m_calc = re.search(
-                    r"\|L\.\s*(\d+)\s+([\d\.]+)\s+([\d\.]+)\s+([\d\.]+)\s+(\d+)\s+([\d\.]+)\s+([\d\.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([\d\.]+)\s+([\d\.]+)\s+([\d\.]+)(?:\|\s*([\d\.]*)\s+([\d\.]*)\s*\|\s*([\d\.-]*)\s+([\d\.-]*)\s+([\d\.-]*))?",
-                    linha
-                )
-                if m_calc:
-                    lance_idx = int(m_calc.group(1))
-                    key = (p_name, lance_idx)
-                    as_nec = float(m_calc.group(13))
+                # Armação adotada: L. n  B H ROS SEL BITL BITE Nb NbH NbB AS RO [ASnec]
+                # (ASnec vem em branco no pilar-parede / método geral)
+                tokens = partes[1].split() if len(partes) >= 2 else []
+                if len(tokens) >= 13 and lance_grupo in lances_map:
+                    l = lances_map[lance_grupo]
+                    try:
+                        l.nb_h = int(tokens[9])
+                        l.nb_b = int(tokens[10])
+                        if len(tokens) >= 14:
+                            l.as_nec_cm2 = float(tokens[13])
+                    except ValueError:
+                        pass
 
-                    if key in lances_map:
-                        l = lances_map[key]
-                        l.as_nec_cm2 = as_nec
-                        if m_calc.group(14) and m_calc.group(14).strip():
-                            try:
-                                l.lambda_lim = float(m_calc.group(14))
-                            except ValueError:
-                                pass
-                        if m_calc.group(16) and m_calc.group(16).strip():
-                            try:
-                                l.fnd_tf = float(m_calc.group(16))
-                            except ValueError:
-                                pass
-                        if m_calc.group(17) and m_calc.group(17).strip():
-                            try:
-                                l.mxd_tf_cm = float(m_calc.group(17))
-                            except ValueError:
-                                pass
-                        if m_calc.group(18) and m_calc.group(18).strip():
-                            try:
-                                l.myd_tf_cm = float(m_calc.group(18))
-                            except ValueError:
-                                pass
+        self._enriquecer_com_partepl(lances_map)
+
+    def _enriquecer_com_partepl(self, lances_map: Dict[Tuple[str, int], LanceAnalise]):
+        """
+        Pilar-parede e lance pelo método geral: o LISPIL traz só 'EFEITOS LOCAIS/LOCALIZADOS:
+        ESFORÇOS PÓRTICO ESPACIAL'. Os esforços de dimensionamento estão em PILAR/NNNN/PARTEPL.LST,
+        tabela 'CARREGAMENTOS DE ESFORÇOS FINAIS DE CÁLCULO PARA DIMENSIONAMENTO APÓS A ENVOLTÓRIA'
+        de cada LANCE (mesma convenção do LISPIL: MdxT = Mxd). Conferido no 055 CA: o trio do
+        LISPIL aparece no PARTEPL em 136 de 136 lances comuns.
+        """
+        faltando: Dict[str, List[int]] = {}
+        for (p_name, lance_num), l in lances_map.items():
+            if l.fnd_tf is None and l.status != "NAO_DIMENSIONADO":
+                faltando.setdefault(p_name, []).append(lance_num)
+        for p_name, lances in faltando.items():
+            num = getattr(self, "_num_pilar", {}).get(p_name)
+            if num is None:
+                continue
+            casos = ler_partepl(os.path.join(self.pasta_pilar, "%04d" % num, "PARTEPL.LST"))
+            for lance_num in lances:
+                c = casos.get((p_name, lance_num))
+                if c:
+                    l = lances_map[(p_name, lance_num)]
+                    l.casos_esforcos = c
+                    l.fonte_esforcos = "PARTEPL"
 
     def _enriquecer_com_carpil(self, lances_map: Dict[Tuple[str, int], LanceAnalise]):
         """Le ESPACIAL/CARPIL.LST para extrair esforco normal caracteristico Nk."""

@@ -7,6 +7,7 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from src.tqs_adapter.building_reader import TQSBuildingReader
 from src.tqs_adapter.pavimentos import filtrar_pavimentos, listar_pastas_pavimento, remover_acentos
+from src.skills.case_06_analise_vigas import secao as secao_viga
 
 
 _remover_acentos = remover_acentos  # compatibilidade com usos internos
@@ -38,6 +39,10 @@ class VigaVao:
     eh_flecha_alerta: bool = False     # 0.85 <= f / f_adm <= 1.0
     contra_flecha_sugerida_cm: float = 0.0
 
+    # Flexão: seções críticas do vão (apoio esq., meio, apoio dir.), esforços característicos
+    flexao: List[Dict[str, Any]] = field(default_factory=list)
+    tipo_secao: int = 1  # TpS do RELGER: 1 = retangular
+
 
 @dataclass
 class VigaDiagnostico:
@@ -62,6 +67,15 @@ class VigaDiagnostico:
     tem_flecha_excessiva: bool = False
     tem_flecha_alerta: bool = False
     contra_flecha_max_cm: float = 0.0
+
+    # Análise de seção (esforços x capacidade)
+    classificacao_secao: str = "SEM_DADOS"  # SUBDIMENSIONADA, NO_LIMITE, ADEQUADA, HIPERDIMENSIONADA
+    util_flexao: float = 0.0   # Md / Md,lim (x/d = 0,45); > 1 exige armadura dupla
+    xd_max: float = 0.0
+    taxa_armadura_max_pct: float = 0.0
+    motivos_secao: List[str] = field(default_factory=list)
+    secoes_sugeridas: List[Dict[str, Any]] = field(default_factory=list)
+    resumo_flecha: str = ""
 
     status: str = "OK"  # 'CRITICO', 'ALERTA', 'OK'
     falhas: List[str] = field(default_factory=list)
@@ -193,6 +207,33 @@ class AuditoriaVigasResultado:
                     f"As_max={v.as_max_cm2:.1f} cm2 ({v.taxa_armadura_estimada_pct:.2f}%)"
                 )
 
+        subs = [v for v in self.vigas if v.classificacao_secao == "SUBDIMENSIONADA"]
+        hipers = [v for v in self.vigas if v.classificacao_secao == "HIPERDIMENSIONADA"]
+        no_lim = [v for v in self.vigas if v.classificacao_secao == "NO_LIMITE"]
+        linhas.append(
+            f"{chr(10)}Analise de Secao: {len(subs)} subdimensionadas | {len(no_lim)} no limite | "
+            f"{len(hipers)} hiperdimensionadas | {sum(1 for v in self.vigas if v.classificacao_secao == 'ADEQUADA')} adequadas."
+        )
+        for v in subs[:8]:
+            linhas.append(
+                f"  * SUB [{v.nome}] {v.secao_predominante} | Md/Md,lim={v.util_flexao:.2f} x/d={v.xd_max:.2f} "
+                f"Vsd/VRd2={v.biela_ratio_max:.2f} | {'; '.join(v.motivos_secao)}"
+            )
+            if v.secoes_sugeridas:
+                linhas.append(f"    -> Nova secao: {secao_viga.texto_opcoes(v.secoes_sugeridas)}")
+        for v in hipers[:8]:
+            linhas.append(
+                f"  * HIPER [{v.nome}] {v.secao_predominante} | Md/Md,lim={v.util_flexao:.2f} "
+                f"Vsd/VRd2={v.biela_ratio_max:.2f} f/f_adm={v.flecha_ratio_max:.2f}"
+            )
+            linhas.append(f"    -> Secao possivel: {secao_viga.texto_opcoes(v.secoes_sugeridas)}")
+
+        com_flecha = sorted((v for v in self.vigas if v.flecha_max_cm > 0), key=lambda x: x.flecha_ratio_max, reverse=True)[:5]
+        if com_flecha:
+            linhas.append(f"{chr(10)}Flechas (maiores relacoes f/f_adm):")
+            for v in com_flecha:
+                linhas.append(f"  * [{v.nome}] {v.resumo_flecha}")
+
         if self.erros_tabela_ferros:
             linhas.append(f"\nErros de Detalhamento em RESESTERR.LST: {len(self.erros_tabela_ferros)} ocorrencias (Bitola 50mm sentinela).")
 
@@ -230,6 +271,13 @@ class AuditoriaVigasResultado:
                 f"{v.nome:<6} | {v.secao_predominante:<10} | {v.m_neg_max_tfm:>9.1f} | {v.m_pos_max_tfm:>9.1f} | "
                 f"{v.as_max_cm2:>8.1f} | {v.vsd_max_tf:>8.1f} | {v.vrd2_tf:>9.1f} | {f_str:>7} | {f_adm_str:>6} | {f_ratio_str:>6} | {v.status:<8}"
             )
+            if v.classificacao_secao != "SEM_DADOS":
+                linhas.append(
+                    f"       -> Secao: {v.classificacao_secao} (Md/Md,lim={v.util_flexao:.2f}, x/d={v.xd_max:.2f}, "
+                    f"Vsd/VRd2={v.biela_ratio_max:.2f}, taxa={v.taxa_armadura_max_pct:.2f}%)"
+                )
+            if v.resumo_flecha:
+                linhas.append(f"       -> Flecha: {v.resumo_flecha}")
             if v.falhas:
                 linhas.append(f"       -> Falhas: {'; '.join(v.falhas)}")
             if v.sugestao_correcao:
@@ -336,6 +384,9 @@ class TQSBeamAnalyzer:
             except Exception:
                 pass
 
+        if os.path.exists(caminho_relger):
+            self._ler_materiais_relger(caminho_relger, res)
+
         # 3. Parse de ESTRIB.LST
         mapa_vigas_estrib = {}
         if os.path.exists(caminho_estrib):
@@ -354,7 +405,7 @@ class TQSBeamAnalyzer:
             v_estrib = mapa_vigas_estrib.get(k)
             v_relger = mapa_vigas_relger.get(k)
 
-            v_diag = self._consolidar_viga(k, v_estrib, v_relger, res.fck_kgf_cm2)
+            v_diag = self._consolidar_viga(k, v_estrib, v_relger, res.fck_kgf_cm2, fyk_kgf_cm2=res.fyk_kgf_cm2)
 
             if filtro_viga:
                 filtro_clean = filtro_viga.strip().upper()
@@ -493,6 +544,57 @@ class TQSBeamAnalyzer:
 
         return mapa
 
+    @staticmethod
+    def _parse_flexao_vao(vb: str) -> List[Dict[str, Any]]:
+        """Extrai as 3 seções críticas (esq., meio, dir.) do bloco FLEXAO de um vão do RELGER."""
+        m = re.search(r"FLEXAO-(.*?)(?=\n\s*CISALHAMENTO-|\Z)", vb, re.S)
+        if not m:
+            return []
+        colunas = ["", "", ""]
+        for linha in m.group(1).split("\n"):
+            partes = linha.split("|")
+            if len(partes) >= 4:
+                for i, txt in enumerate(partes[-3:]):
+                    colunas[i] += txt + "\n"
+
+        def num(rx: str, txt: str) -> float:
+            mm = re.search(rx, txt)
+            return float(mm.group(1)) if mm else 0.0
+
+        secoes = []
+        for i, (ap, sinal) in enumerate((("esq", "-"), ("vao", "+"), ("dir", "-"))):
+            txt = colunas[i]
+            mk = num(r"M\.\[-\]\s*=\s*([\d\.]+)", txt) if sinal == "-" else num(r"M\.\[\+\]\s*Max=\s*([\d\.]+)", txt)
+            m_as = re.search(r"\bAs\s*=\s*([\d\.]+)\s+-(\w+)-", txt)
+            secoes.append({
+                "apoio": ap,
+                "sinal": sinal,
+                "mk_tfm": mk,
+                "as_cm2": float(m_as.group(1)) if m_as else 0.0,
+                "tipo": m_as.group(2) if m_as else "",
+                "asl_cm2": num(r"AsL=\s*([\d\.]+)", txt),
+                "xd": num(r"x/d\s*=\s*([\d\.]+)", txt),
+                "xd_max": num(r"x/dMx=\s*([\d\.]+)", txt),
+                "cg_cm": num(r"CG=\s*([\d\.]+)", txt),
+                "asmin_cm2": num(r"Asmn,(?:sup|inf)\s*=\s*([\d\.]+)", txt),
+            })
+        return secoes
+
+    @staticmethod
+    def _ler_materiais_relger(caminho: str, res: "AuditoriaVigasResultado") -> None:
+        """fck e aço do cabeçalho do RELGER (o ESTRIB, se existir, sobrescreve depois)."""
+        try:
+            with open(caminho, "r", encoding="latin1", errors="ignore") as f:
+                cab = f.read(6000)
+        except Exception:
+            return
+        m = re.search(r"fck=\s*([\d\.]+)", cab)
+        if m:
+            res.fck_kgf_cm2 = float(m.group(1))
+        m = re.search(r"Aco\s*:\s*CA\s*(\d+)", cab)
+        if m:
+            res.fyk_kgf_cm2 = float(m.group(1)) * 100.0
+
     def _parse_relger_lst(self, caminho_arquivo: str) -> Dict[int, Dict[str, Any]]:
         """Lê RELGER.LST e extrai esforços envolventes de flexão, armaduras e ELS (flechas)."""
         mapa = {}
@@ -538,11 +640,15 @@ class TQSBeamAnalyzer:
                 eh_excedida = tem_excesso_els or (flecha_cm > flecha_adm_cm > 0.0)
                 eh_alerta = (0.85 <= flecha_ratio <= 1.0) and not eh_excedida
 
+                m_tps = re.search(r"/TpS=\s*(\d+)", vb)
+
                 vaos_rel.append({
                     "vao_id": vao_id,
                     "comp_m": comp_m,
                     "bw_cm": bw_cm,
                     "h_cm": h_cm,
+                    "flexao": self._parse_flexao_vao(vb),
+                    "tipo_secao": int(m_tps.group(1)) if m_tps else 1,
                     "flecha_cm": flecha_cm,
                     "flecha_adm_cm": flecha_adm_cm,
                     "flecha_ratio": flecha_ratio,
@@ -576,7 +682,8 @@ class TQSBeamAnalyzer:
         v_num: int,
         v_estrib: Optional[Dict[str, Any]],
         v_relger: Optional[Dict[str, Any]],
-        fck_kgf_cm2: float
+        fck_kgf_cm2: float,
+        fyk_kgf_cm2: float = 5000.0,
     ) -> VigaDiagnostico:
         """Cruza dados de cisalhamento, flexão e ELS (flechas) para gerar diagnóstico e soluções."""
         nome = (v_estrib.get("nome") if v_estrib else None) or (v_relger.get("nome") if v_relger else f"V{v_num}")
@@ -623,6 +730,8 @@ class TQSBeamAnalyzer:
                 eh_flecha_excessiva=eh_fl_exc,
                 eh_flecha_alerta=eh_fl_alt,
                 contra_flecha_sugerida_cm=cf_sug,
+                flexao=els_dados.get("flexao", []),
+                tipo_secao=els_dados.get("tipo_secao", 1),
             ))
 
         sec_predominante = "-"
@@ -741,6 +850,60 @@ class TQSBeamAnalyzer:
         elif tem_bitola_50 and vaos_curtos:
             sugestoes.append("Unificar nos no modelador para eliminar vaos residuais de poucos centimetros")
 
+        # 7) Análise de seção: esforços x capacidade, hiper/subdimensionamento e nova seção
+        if vaos_obj and not any(v.flexao for v in vaos_obj) and (m_neg_max > 0 or m_pos_max > 0):
+            # sem detalhe por vão: usa as envolventes da viga na seção do vão mais exigente
+            ref = max(vaos_obj, key=lambda v: v.bw_cm * v.h_cm * -1)
+            ref.flexao = [
+                {"apoio": "esq", "sinal": "-", "mk_tfm": m_neg_max, "as_cm2": as_max, "tipo": "",
+                 "asl_cm2": 0.0, "xd": 0.0, "xd_max": 0.0, "cg_cm": 0.0, "asmin_cm2": 0.0},
+                {"apoio": "vao", "sinal": "+", "mk_tfm": m_pos_max, "as_cm2": as_max, "tipo": "",
+                 "asl_cm2": 0.0, "xd": 0.0, "xd_max": 0.0, "cg_cm": 0.0, "asmin_cm2": 0.0},
+            ]
+
+        analise = secao_viga.classificar(
+            vaos_obj, fck_kgf_cm2, fyk_kgf_cm2,
+            tem_biela_excedida=tem_biela_excedida,
+            tem_flecha_excessiva=tem_flecha_excessiva,
+            secao_t=any(v.tipo_secao != 1 for v in vaos_obj),
+        )
+        classificacao = analise["classificacao"]
+        met = analise["metricas"] or {}
+        opcoes = analise["opcoes"]
+
+        if met.get("dupla"):
+            if status == "OK":
+                status = "ALERTA"
+            falhas.append(
+                f"Flexao subdimensionada: Md/Md,lim = {met['util_flexao']:.2f} (>1 exige armadura dupla, x/d > 0,45)"
+            )
+        if met.get("taxa_pct", 0.0) > secao_viga.TAXA_MAX_PCT:
+            status = "CRITICO"
+            falhas.append(f"Taxa de armadura {met['taxa_pct']:.1f}% > {secao_viga.TAXA_MAX_PCT:.0f}% da secao (NBR 6118 17.3.5.2.4)")
+
+        if classificacao == "SUBDIMENSIONADA":
+            if opcoes:
+                sugestoes.append("Nova secao: " + secao_viga.texto_opcoes(opcoes))
+            else:
+                sugestoes.append(
+                    f"Nenhuma secao ate {secao_viga.H_MAX_CM:.0f} cm de altura ou {secao_viga.BW_MAX_CM:.0f} cm de largura resolve: "
+                    "revisar apoios, cargas e concepcao (viga de transicao / pilar / laje)"
+                )
+        elif classificacao == "HIPERDIMENSIONADA" and opcoes:
+            sugestoes.append("Secao com folga (economia): " + secao_viga.texto_opcoes(opcoes))
+        if analise.get("secao_t") and classificacao in ("SUBDIMENSIONADA", "HIPERDIMENSIONADA"):
+            sugestoes.append("Secao T: conferir mesa colaborante, as contas usam apenas a alma")
+
+        resumo_flecha = ""
+        fl_vaos = [v for v in vaos_obj if v.flecha_cm > 0]
+        if fl_vaos:
+            vf = max(fl_vaos, key=lambda v: v.flecha_ratio)
+            l_h = (vf.comp_m * 100.0 / vf.h_cm) if vf.h_cm else 0.0
+            resumo_flecha = (
+                f"Vao {vf.vao_id}: f={vf.flecha_cm:.1f} cm, f_adm={vf.flecha_adm_cm:.1f} cm "
+                f"({vf.flecha_ratio * 100:.0f}%), L/f={vf.relacao_l_f:.0f}, L/h={l_h:.1f}"
+            )
+
         sugestao_final = " | ".join(sugestoes) if sugestoes else None
 
         return VigaDiagnostico(
@@ -762,6 +925,13 @@ class TQSBeamAnalyzer:
             tem_flecha_excessiva=tem_flecha_excessiva,
             tem_flecha_alerta=tem_flecha_alerta,
             contra_flecha_max_cm=contra_flecha_max,
+            classificacao_secao=classificacao,
+            util_flexao=met.get("util_flexao", 0.0),
+            xd_max=met.get("xd_max", 0.0),
+            taxa_armadura_max_pct=met.get("taxa_pct", 0.0),
+            motivos_secao=analise["motivos"],
+            secoes_sugeridas=opcoes,
+            resumo_flecha=resumo_flecha,
             status=status,
             falhas=falhas,
             sugestao_correcao=sugestao_final,

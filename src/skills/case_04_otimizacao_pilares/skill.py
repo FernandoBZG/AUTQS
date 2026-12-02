@@ -19,7 +19,10 @@ class OtimizacaoPilaresSkill(BaseSkill):
             "Audita e analisa o dimensionamento de todos os pilares do edificio TQS em milissegundos. "
             "Identifica lances nao dimensionados (erros de calculo), lances hiper-armados (rho >= 2.5%, "
             "congestionamento de armadura) e lances superdimensionados (capacidade ociosa > 70%). "
-            "Fornece redimensionamento sugerido e projecao de economia de aco (kg) e concreto (m3)."
+            "Fornece redimensionamento sugerido e projecao de economia de aco (kg) e concreto (m3). "
+            "Tambem verifica a secao pelos esforcos (FNd, Mxd, Myd contra a capacidade N-M), classifica cada "
+            "lance como subdimensionado, no limite, adequado ou hiperdimensionado, sugere nova secao (b x h) "
+            "e analisa a esbeltez (lambda x lambda1, 2a ordem)."
         )
 
     def executar(
@@ -57,6 +60,7 @@ class OtimizacaoPilaresSkill(BaseSkill):
                 "hiper_armados": resumo.total_hiper_armados,
                 "superdimensionados": resumo.total_superdimensionados,
                 "esbeltos": resumo.total_esbeltos,
+                "analise_secao": resumo.contagem_secao(),
                 "taxa_media_armadura_pct": round(resumo.taxa_media_armadura, 2),
                 "economia_potencial_aco_kg": round(resumo.economia_potencial_aco_kg, 1),
                 "economia_potencial_concreto_m3": round(resumo.economia_potencial_concreto_m3, 2),
