@@ -305,6 +305,178 @@ def resolver_rotulos_pilares(dwg: Any, na_estrutura) -> List[Dict[str, Any]]:
     return movidos
 
 
+# ---------------------------------------------------------------- contrapiso
+NIVEL_X_LAJE = 241        # X de laje na planta de formas
+NIVEL_CA = 10             # "CA" (contrapiso armado), no lugar do nome da laje
+NIVEL_CA_ESPESSURA = 13   # "h=10" logo abaixo
+ALTURA_CA = 12.0
+ALTURA_CA_ESPESSURA = 10.0
+DY_CA = 3.0               # base do "CA" acima do cruzamento do X
+DY_CA_ESPESSURA = -14.0   # base do "h=.." abaixo do cruzamento (17 cm abaixo do "CA", como na R01)
+
+
+def _diagonais(segs, tol: float = 0.5):
+    """Junta segmentos colineares (diagonal interrompida por viga, furo etc.) numa só diagonal."""
+    import math
+    norm = []
+    for x1, y1, x2, y2 in segs:
+        if (x2, y2) < (x1, y1):
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        norm.append((x1, y1, x2, y2))
+    usado = [False] * len(norm)
+    out = []
+    for i, s in enumerate(norm):
+        if usado[i]:
+            continue
+        usado[i] = True
+        grupo = [s]
+        ux, uy = s[2] - s[0], s[3] - s[1]
+        n = math.hypot(ux, uy)
+        if n < 1e-9:
+            continue
+        ux, uy = ux / n, uy / n
+        mudou = True
+        while mudou:
+            mudou = False
+            for j, t in enumerate(norm):
+                if usado[j]:
+                    continue
+                vx, vy = t[2] - t[0], t[3] - t[1]
+                m = math.hypot(vx, vy)
+                if m < 1e-9 or abs(ux * vy / m - uy * vx / m) > 2e-3:
+                    continue
+                if abs((t[0] - s[0]) * uy - (t[1] - s[1]) * ux) > tol or \
+                        abs((t[2] - s[0]) * uy - (t[3] - s[1]) * ux) > tol:
+                    continue
+                usado[j] = True
+                grupo.append(t)
+                mudou = True
+        pts = [(g[0], g[1]) for g in grupo] + [(g[2], g[3]) for g in grupo]
+        proj = [(q[0] - s[0]) * ux + (q[1] - s[1]) * uy for q in pts]
+        a, b = pts[proj.index(min(proj))], pts[proj.index(max(proj))]
+        out.append((a[0], a[1], b[0], b[1]))
+    return out
+
+
+def _cruzamento(a, b):
+    """Ponto de cruzamento de dois segmentos e a posição relativa (t, u) em cada um."""
+    x1, y1, x2, y2 = a
+    x3, y3, x4, y4 = b
+    den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(den) < 1e-9:
+        return None
+    t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den
+    u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / den
+    return (x1 + t * (x2 - x1), y1 + t * (y2 - y1), t, u)
+
+
+def detectar_x_lajes(dwg: Any, na_estrutura):
+    """
+    X de laje (nível 241) da planta: (cruzamento, retângulo envolvente) de cada par de
+    diagonais que se cruzam. Primeiro os X "cheios" (cruzam perto do meio das duas),
+    depois os que sobraram com diagonal parcial.
+    """
+    it = dwg.iterator
+    it.Begin()
+    segs = []
+    while True:
+        if it.GetElementReadPosition() and it.level == NIVEL_X_LAJE and na_estrutura(it.x1, it.y1):
+            if it.elementName == "Linha":
+                segs.append((it.x1, it.y1, it.x2, it.y2))
+            elif it.elementName == "Polyline":
+                pts = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                segs += [(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(len(pts) - 1)]
+        if not it.Next():
+            break
+    diag = [d for d in _diagonais(segs) if abs(d[2] - d[0]) > 5 and abs(d[3] - d[1]) > 5]
+    xs, usados = [], set()
+    for faixa in ((0.3, 0.7), (0.05, 0.95)):
+        for i in range(len(diag)):
+            for j in range(i + 1, len(diag)):
+                if i in usados or j in usados:
+                    continue
+                c = _cruzamento(diag[i], diag[j])
+                if c and faixa[0] < c[2] < faixa[1] and faixa[0] < c[3] < faixa[1]:
+                    px = [diag[i][0], diag[i][2], diag[j][0], diag[j][2]]
+                    py = [diag[i][1], diag[i][3], diag[j][1], diag[j][3]]
+                    xs.append(((c[0], c[1]), (min(px), min(py), max(px), max(py))))
+                    usados |= {i, j}
+    return xs
+
+
+def ler_marcas_contrapiso(TQSDwg: Any, caminho: str, caminho_for: str):
+    """Marcas "CA"/"h=.." da planta de outra prancha, levadas para as coordenadas do FOR."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(suffix=".DWG", prefix="geocp_")
+    os.close(fd)
+    shutil.copy2(caminho, tmp)  # caminho longo é lido de forma inconsistente pelo TQSDwg
+    try:
+        ox, oy = _offset_moldura(TQSDwg, tmp)
+        dx, dy, _ = calcular_deslocamento(TQSDwg, tmp, caminho_for, ox, oy)
+        dwg = TQSDwg.Dwg()
+        dwg.file.Open(tmp)
+        it = dwg.iterator
+        it.Begin()
+        marcas = []
+        while True:
+            if it.GetElementReadPosition() and it.elementName == "Texto" \
+                    and it.level in (NIVEL_CA, NIVEL_CA_ESPESSURA) \
+                    and it.y1 < Y_ESTRUTURA + oy:
+                marcas.append((it.level, it.x1 - dx, it.y1 - dy, it.text.strip()))
+            if not it.Next():
+                break
+        dwg.file.Close()
+        return marcas
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def inserir_contrapiso(dwg: Any, na_estrutura, marcas_ref, espessura: Optional[float]) -> Dict[str, Any]:
+    """
+    Escreve "CA" e "h=.." no cruzamento de cada X de laje que tinha "CA" na referência
+    (ou de todos os X, quando só a espessura é dada). Os textos ficam alinhados à esquerda,
+    centrados pela largura do "h=..", como na prancha emitida.
+    """
+    cas = [(x, y) for lvl, x, y, t in marcas_ref if lvl == NIVEL_CA and t == "CA"]
+    esp_ref = [t for lvl, x, y, t in marcas_ref if lvl == NIVEL_CA_ESPESSURA and t.lower().startswith("h=")]
+    if not cas and espessura is None:
+        return {"x_lajes": None, "marcados": 0}
+    if espessura is not None:
+        texto_esp = f"h={espessura:g}"
+    else:
+        texto_esp = max(set(esp_ref), key=esp_ref.count) if esp_ref else None
+
+    xs = detectar_x_lajes(dwg, na_estrutura)
+
+    def contem(x, p):
+        return x[1][0] < p[0] < x[1][2] and x[1][1] < p[1] < x[1][3]
+
+    alvo = [x for x in xs if any(contem(x, p) for p in cas)] if cas else xs
+    sem_x = [[round(p[0], 1), round(p[1], 1)] for p in cas if not any(contem(x, p) for x in xs)]
+
+    largura = max(LARGURA_CARACTERE * ALTURA_CA * 2,
+                  LARGURA_CARACTERE * ALTURA_CA_ESPESSURA * len(texto_esp or ""))
+    dwg.draw.color = -1  # cor do nível
+    dwg.draw.style = 0
+    for (cx, cy), _ in alvo:
+        x0 = cx - largura / 2.0
+        dwg.draw.level = NIVEL_CA
+        dwg.draw.Text(x0, cy + DY_CA, ALTURA_CA, 0.0, "CA")
+        if texto_esp:
+            dwg.draw.level = NIVEL_CA_ESPESSURA
+            dwg.draw.Text(x0, cy + DY_CA_ESPESSURA, ALTURA_CA_ESPESSURA, 0.0, texto_esp)
+    return {
+        "x_lajes": len(xs),
+        "marcados": len(alvo),
+        "espessura": texto_esp,
+        "x_sem_marca": [[round(c[0], 1), round(c[1], 1)] for c, _ in xs if all(c != a[0] for a in alvo)],
+        "marcas_sem_x": sem_x,
+    }
+
+
 class CAGeometryBuilder:
     """
     Construtor e montador executivo de pranchas de Geometria de Concreto Armado (TQS CA).
@@ -328,6 +500,8 @@ class CAGeometryBuilder:
         escala: float = 50.0,
         caminho_referencia: Optional[str] = None,
         deslocamento: Optional[Tuple[float, float]] = None,
+        contrapiso_referencia: Optional[str] = None,
+        contrapiso_espessura: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Executa a montagem completa da geometria executiva do pavimento:
@@ -338,6 +512,11 @@ class CAGeometryBuilder:
         5. Purga os cabeçalhos provisórios do TQS.
         6. Insere a moldura, o título executivo e as notas/legendas técnicas.
         7. Ajusta a escala e audita a integridade geométrica.
+
+        Contrapiso: os X de laje (nível 241) que tinham "CA" na prancha de referência
+        recebem de novo "CA" / "h=..". ``contrapiso_referencia`` usa outra prancha (ex.: a
+        última revisão) como fonte dessas marcas; ``contrapiso_espessura`` sem marcas na
+        referência põe "CA" / "h=<esp>" em todos os X.
         """
         if not os.path.exists(pasta_pavimento):
             raise FileNotFoundError(f"Pasta do pavimento não encontrada: {pasta_pavimento}")
@@ -410,6 +589,7 @@ class CAGeometryBuilder:
         moldura_elems = []
         title_elems = []
         notes_elems = []
+        marcas_ref = []  # textos de contrapiso da referência, já em coordenadas do FOR
 
         if tmp_ref:
             dwg_src = self.TQSDwg.Dwg()
@@ -468,6 +648,11 @@ class CAGeometryBuilder:
                             if chave not in vistos:
                                 vistos.add(chave)
                                 notes_elems.append(item)
+
+                    # Marcas de contrapiso na planta ("CA" no nível 10 + "h=.." no nível 13)
+                    elif name == "Texto" and lvl in (NIVEL_CA, NIVEL_CA_ESPESSURA) and \
+                            y < Y_ESTRUTURA + oy:
+                        marcas_ref.append((lvl, it.x1 - dx, it.y1 - dy, it.text.strip()))
                 if not it.Next():
                     break
             dwg_src.file.Close()
@@ -548,6 +733,16 @@ class CAGeometryBuilder:
                     bname, bx, by, escx, escy, bang = n["block"]
                     dwg_geo.draw.BlockInsert(bname, bx, by, escx, escy, bang)
 
+        # 5a. Contrapiso: "CA" / "h=.." nos X de laje
+        if contrapiso_referencia:
+            if not os.path.isfile(contrapiso_referencia):
+                raise FileNotFoundError(f"Prancha de referência do contrapiso não encontrada: {contrapiso_referencia}")
+            marcas_ref = ler_marcas_contrapiso(self.TQSDwg, contrapiso_referencia, caminho_for)
+        contrapiso = inserir_contrapiso(
+            dwg_geo, lambda x, y: y + dy < Y_ESTRUTURA + oy,
+            marcas_ref, contrapiso_espessura,
+        )
+
         # 5b. Anticolisão dos rótulos de pilar (pilares gêmeos de junta etc.)
         rotulos_movidos = resolver_rotulos_pilares(
             dwg_geo, lambda x, y: y + dy < Y_ESTRUTURA + oy
@@ -623,6 +818,7 @@ class CAGeometryBuilder:
             "escala": escala,
             "deslocamento_prancha": {"dx": -dx, "dy": -dy, "pontos_casados": pontos_casados},
             "rotulos_pilares_movidos": rotulos_movidos,
+            "contrapiso": contrapiso,
             "auditoria": {
                 "estrutura_dentro_da_moldura": estrutura_na_moldura,
                 "extensao_moldura": [round(v, 1) for v in ext_moldura] if tem_moldura else None,
