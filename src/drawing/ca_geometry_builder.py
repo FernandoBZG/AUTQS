@@ -144,6 +144,167 @@ def _geom_elemento(it: Any, name: str) -> Any:
     return None
 
 
+# Largura média de um caractere da fonte do TQS, em alturas de texto (medido nos
+# rótulos de pilar: entre 0,67 e 0,73).
+LARGURA_CARACTERE = 0.72
+ALTURA_UTIL = 0.8   # altura dos algarismos/maiúsculas, em alturas de texto
+FOLGA_ROTULO = 7.0  # distância rótulo-pilar usada pelo TQS (cm)
+TOLERANCIA_TOQUE = 1.0  # encostos menores que isso (cm) não contam como conflito
+
+
+def _caixa_texto(x: float, y: float, h: float, ang: float, n: int) -> Tuple[float, float, float, float]:
+    """Retângulo envolvente aproximado de um texto alinhado à esquerda/base."""
+    w = LARGURA_CARACTERE * h * n
+    h = ALTURA_UTIL * h
+    a = ang % 360.0
+    if abs(a - 90.0) < 1.0:
+        return (x - h, y, x, y + w)
+    if abs(a - 270.0) < 1.0:
+        return (x, y - w, x + h, y)
+    if abs(a - 180.0) < 1.0:
+        return (x - w, y - h, x, y)
+    return (x, y, x + w, y + h)
+
+
+def _sobrepoe(a, b, tol: float = 0.0) -> bool:
+    return a[0] + tol < b[2] and b[0] + tol < a[2] and a[1] + tol < b[3] and b[1] + tol < a[3]
+
+
+def resolver_rotulos_pilares(dwg: Any, na_estrutura) -> List[Dict[str, Any]]:
+    """
+    Afasta rótulos de pilar (nome no nível 9 + seção no nível 12 logo abaixo) que
+    colidem com outro rótulo, outro texto ou outro pilar — caso típico dos pilares
+    gêmeos de junta, em que o TQS põe os dois rótulos à direita de cada pilar e eles
+    se sobrepõem. O grupo é levado para a primeira posição livre em volta do próprio
+    pilar (esquerda-abaixo, direita-abaixo, esquerda-acima, direita-acima), com a
+    mesma folga que o TQS usa. ``na_estrutura(x, y)`` restringe à planta (sem notas).
+    Devolve a lista de rótulos movidos.
+    """
+    import re
+    it = dwg.iterator
+    it.Begin()
+    textos = []
+    pilares = []
+    while True:
+        pos = it.GetElementReadPosition()
+        if pos:
+            n = it.elementName
+            if n == "Texto" and na_estrutura(it.x1, it.y1):
+                textos.append({
+                    "pos": pos, "level": it.level, "x": it.x1, "y": it.y1, "h": it.textHeight,
+                    "ang": it.textAngle, "txt": it.text, "cor": _cor_crua(dwg, pos), "style": it.style,
+                })
+            elif n == "Polyline" and it.level in (2, 3, 4) and na_estrutura(it.x1, it.y1):
+                pts = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                if len(pts) >= 4 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6:
+                    xs = [p[0] for p in pts]
+                    ys = [p[1] for p in pts]
+                    pilares.append((min(xs), min(ys), max(xs), max(ys)))
+        if not it.Next():
+            break
+
+    for t in textos:
+        t["caixa"] = _caixa_texto(t["x"], t["y"], t["h"], t["ang"], len(t["txt"]))
+
+    # Grupos de rótulo de pilar
+    grupos = []
+    usados = set()
+    for t in textos:
+        if t["level"] == 9 and abs(t["ang"]) < 0.01 and re.fullmatch(r"P\d+[A-Z]?", t["txt"].strip()):
+            membros = [t] + [s for s in textos if s["level"] == 12 and abs(s["x"] - t["x"]) < 0.5
+                             and 0 < t["y"] - s["y"] < 2.5 * t["h"] and abs(s["ang"]) < 0.01]
+            cx = [m["caixa"] for m in membros]
+            caixa = (min(c[0] for c in cx), min(c[1] for c in cx), max(c[2] for c in cx), max(c[3] for c in cx))
+            # pilar do rótulo: o mais próximo da caixa
+            def dist(p):
+                ddx = max(p[0] - caixa[2], caixa[0] - p[2], 0.0)
+                ddy = max(p[1] - caixa[3], caixa[1] - p[3], 0.0)
+                return ddx * ddx + ddy * ddy
+            # Posição padrão do TQS: rótulo começa FOLGA_ROTULO à direita do pilar, logo
+            # abaixo dele. Só se nenhum pilar bater com isso vale o mais próximo.
+            padrao = [p for p in pilares if abs(p[2] + FOLGA_ROTULO - t["x"]) < 0.5
+                      and -3.0 * t["h"] < p[1] - caixa[3] < 3.0 * t["h"]]
+            if padrao:
+                pilar = min(padrao, key=dist)
+            else:
+                pilar = min(pilares, key=dist) if pilares else None
+            grupos.append({"nome": t["txt"].strip(), "membros": membros, "caixa": caixa, "pilar": pilar})
+            usados.update(id(m) for m in membros)
+
+    outros = [t["caixa"] for t in textos if id(t) not in usados]
+
+    def dist2(p, caixa):
+        ddx = max(p[0] - caixa[2], caixa[0] - p[2], 0.0)
+        ddy = max(p[1] - caixa[3], caixa[1] - p[3], 0.0)
+        return ddx * ddx + ddy * ddy
+
+    def com_quem(g, caixa):
+        """Textos que se sobrepõem à caixa (contornos de pilar não contam)."""
+        r = [t["txt"] for t in textos if id(t) not in usados and _sobrepoe(caixa, t["caixa"], TOLERANCIA_TOQUE)]
+        return r + [o["nome"] for o in grupos if o is not g and _sobrepoe(caixa, o["caixa"], TOLERANCIA_TOQUE)]
+
+    def em_conflito(g, caixa):
+        return bool(com_quem(g, caixa))
+
+    def aceitavel(g, caixa):
+        """Posição nova: sem texto, sem pilar embaixo e mais perto do próprio pilar que de qualquer outro."""
+        if em_conflito(g, caixa) or any(_sobrepoe(caixa, p) for p in pilares):
+            return False
+        d_proprio = dist2(g["pilar"], caixa)
+        # compara por valor: o mesmo pilar pode ter contorno repetido em níveis diferentes
+        return all(dist2(p, caixa) > d_proprio for p in pilares if p != g["pilar"])
+
+    def candidatos(g):
+        c, p = g["caixa"], g["pilar"]
+        w, h = c[2] - c[0], c[3] - c[1]
+        abaixo = c[1]                       # mantém a altura original
+        acima = p[3] + FOLGA_ROTULO         # ou logo acima do pilar
+        return [
+            (p[0] - FOLGA_ROTULO - w, abaixo),
+            (p[2] + FOLGA_ROTULO, abaixo),
+            (p[0] - FOLGA_ROTULO - w, acima),
+            (p[2] + FOLGA_ROTULO, acima),
+        ]
+
+    movidos = []
+    # 1ª passada: só "à esquerda, embaixo", do pilar mais à esquerda para a direita —
+    #   num par de gêmeos é o da esquerda que vai para o lado de fora.
+    # 2ª passada: qualquer posição, para o que ainda estiver em conflito.
+    ordem = sorted((g for g in grupos if g["pilar"] is not None), key=lambda g: g["pilar"][0])
+    for passada in (1, 2):
+        for g in ordem:
+            if g.get("movido") or not em_conflito(g, g["caixa"]):
+                continue
+            c = g["caixa"]
+            g["conflito"] = com_quem(g, c)
+            cands = candidatos(g)[:1] if passada == 1 else candidatos(g)
+            for nx, ny in cands:
+                nova = (nx, ny, nx + (c[2] - c[0]), ny + (c[3] - c[1]))
+                if aceitavel(g, nova):
+                    ddx, ddy = nx - c[0], ny - c[1]
+                    for m in g["membros"]:
+                        m["nx"], m["ny"] = m["x"] + ddx, m["y"] + ddy
+                    g["caixa"] = nova
+                    g["movido"] = True
+                    movidos.append({"pilar": g["nome"], "dx": round(ddx, 1), "dy": round(ddy, 1), "conflito": g["conflito"]})
+                    break
+    for g in ordem:
+        if not g.get("movido") and em_conflito(g, g["caixa"]):
+            movidos.append({"pilar": g["nome"], "dx": None, "dy": None, "sem_posicao_livre": True,
+                            "conflito": com_quem(g, g["caixa"])})
+
+    # Regrava os textos movidos (apaga do fim para o início: posições anteriores seguem válidas)
+    mover = sorted((m for g in grupos for m in g["membros"] if "nx" in m), key=lambda m: m["pos"], reverse=True)
+    for m in mover:
+        dwg.edit.Erase(m["pos"])
+    for m in mover:
+        dwg.draw.level = m["level"]
+        dwg.draw.color = m["cor"]
+        dwg.draw.style = m["style"]
+        dwg.draw.Text(m["nx"], m["ny"], m["h"], m["ang"], m["txt"])
+    return movidos
+
+
 class CAGeometryBuilder:
     """
     Construtor e montador executivo de pranchas de Geometria de Concreto Armado (TQS CA).
@@ -387,6 +548,11 @@ class CAGeometryBuilder:
                     bname, bx, by, escx, escy, bang = n["block"]
                     dwg_geo.draw.BlockInsert(bname, bx, by, escx, escy, bang)
 
+        # 5b. Anticolisão dos rótulos de pilar (pilares gêmeos de junta etc.)
+        rotulos_movidos = resolver_rotulos_pilares(
+            dwg_geo, lambda x, y: y + dy < Y_ESTRUTURA + oy
+        )
+
         # Garante propriedades do desenho: Formas -> Planta de formas
         dwg_geo.settings.systemId = 2  # Formas (IEDFOR)
         dwg_geo.settings.subSystemId = 2  # Planta de formas
@@ -456,6 +622,7 @@ class CAGeometryBuilder:
             "backup_criado": bkp_path if backup_criado else None,
             "escala": escala,
             "deslocamento_prancha": {"dx": -dx, "dy": -dy, "pontos_casados": pontos_casados},
+            "rotulos_pilares_movidos": rotulos_movidos,
             "auditoria": {
                 "estrutura_dentro_da_moldura": estrutura_na_moldura,
                 "extensao_moldura": [round(v, 1) for v in ext_moldura] if tem_moldura else None,
