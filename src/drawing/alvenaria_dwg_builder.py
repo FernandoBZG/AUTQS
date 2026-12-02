@@ -127,21 +127,43 @@ class AlvenariaDwgBuilder:
 
     @staticmethod
     def _bounds_planta_referencia(caminho_dwg: str) -> Optional[List[float]]:
-        """Envelope (min_x, max_x, min_y, max_y) dos blocos de alvenaria (níveis 203/241) de uma prancha."""
+        """
+        Envelope (min_x, max_x, min_y, max_y) dos blocos de alvenaria (níveis 203/241) da planta
+        de uma prancha. A legenda de blocos cerâmicos também desenha blocos nesses níveis; por isso
+        só vale o maior grupo de pontos, separando grupos por vãos > 150 cm em X e depois em Y.
+        Sem isso a legenda inflava o envelope e a coluna técnica perdia o miolo da legenda.
+        """
         dwg = TQSDwg.Dwg(pedmv=0)
         if dwg.file.Open(caminho_dwg) != 0:
             return None
-        b = [1e9, -1e9, 1e9, -1e9]
+        pts = []
         it = dwg.iterator
         it.Begin()
         while True:
             if it.GetElementReadPosition() and it.level in (203, 241) and it.elementName == "Linha":
-                for x, y in ((it.x1, it.y1), (it.x2, it.y2)):
-                    b = [min(b[0], x), max(b[1], x), min(b[2], y), max(b[3], y)]
+                pts.append((it.x1, it.y1))
+                pts.append((it.x2, it.y2))
             if not it.Next():
                 break
         dwg.file.Close()
-        return b if b[0] < 1e8 else None
+        if not pts:
+            return None
+
+        def _maior_grupo(pontos, eixo, vao=150.0):
+            pontos = sorted(pontos, key=lambda p: p[eixo])
+            grupos, atual = [], [pontos[0]]
+            for p in pontos[1:]:
+                if p[eixo] - atual[-1][eixo] > vao:
+                    grupos.append(atual)
+                    atual = []
+                atual.append(p)
+            grupos.append(atual)
+            return max(grupos, key=len)
+
+        pts = _maior_grupo(_maior_grupo(pts, 0), 1)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return [min(xs), max(xs), min(ys), max(ys)]
 
     @staticmethod
     def _bbox_nivel(caminho_dwg: str, nivel: int) -> Optional[List[float]]:
@@ -466,7 +488,7 @@ class AlvenariaDwgBuilder:
             "escala": escala,
             "moldura": moldura_escolhida,
             "modo_prancha": "relativo" if modo_relativo else "legado",
-            "corte_como_bloco": bloco_corte_inserido,
+            "corte_explodido": bloco_corte_inserido,
             "elementos_purgados": len(posicoes_para_apagar),
             "total_lajes": total_lajes,
             "total_vaos": vaos_inseridos,
@@ -496,7 +518,7 @@ class AlvenariaDwgBuilder:
         y_min = by0
         bloco_corte = False
         if p_corte and os.path.exists(p_corte):
-            bloco_corte = self._inserir_corte_esquematico_como_bloco(
+            bloco_corte = self._inserir_corte_esquematico(
                 dwg, p_corte, bounds_planta=bounds_planta, ancora_topo_esq=(x_cursor, y_faixa)
             )
             if bloco_corte and self._bbox_corte_inserido:
@@ -537,10 +559,10 @@ class AlvenariaDwgBuilder:
             dwg, elementos_referencia.get("laterais", []), bounds_planta=bounds_planta, y_topo_selo=y_topo_selo
         )
 
-        # 11. REGRA 2: Carregar e Inserir o Corte Esquematico compilado do edificio como Bloco
+        # 11. REGRA 2: Carregar e Inserir o Corte Esquematico compilado do edificio (explodido)
         bloco_corte_inserido = False
         if p_corte and os.path.exists(p_corte):
-            bloco_corte_inserido = self._inserir_corte_esquematico_como_bloco(
+            bloco_corte_inserido = self._inserir_corte_esquematico(
                 dwg, p_corte, bounds_planta=bounds_planta
             )
 
@@ -870,7 +892,7 @@ class AlvenariaDwgBuilder:
             dwg.draw.Text(x, y, 9.0, 0.0, tit)
             dwg.draw.Text(x + 40.0, y - 16.0, 9.0, 0.0, sub)
 
-    def _inserir_corte_esquematico_como_bloco(
+    def _inserir_corte_esquematico(
         self,
         dwg: TQSDwg.Dwg,
         caminho_corte: str,
@@ -879,7 +901,7 @@ class AlvenariaDwgBuilder:
     ) -> bool:
         """
         REGRA 2: Carrega o arquivo compilado de Corte Esquematico (ex: ESPACIAL/FOR_Corte Esquematico com Prismas.DWG)
-        e o insere como um Bloco nativo unico na prancha, posicionando na coluna tecnica a direita da planta util.
+        e o insere SEMPRE explodido (elementos soltos) na prancha, posicionando na coluna tecnica a direita da planta util.
         """
         try:
             if not os.path.exists(caminho_corte):
@@ -922,23 +944,67 @@ class AlvenariaDwgBuilder:
                 y_ins = target_y - c_bx[2]
             self._bbox_corte_inserido = [x_ins + c_bx[0], x_ins + c_bx[1], y_ins + c_bx[2], y_ins + c_bx[3]]
 
-            res_load = dwg.draw.BlockLoadFromDwg(caminho_corte)
-            if res_load != 0:
-                return False
-
-            nome_esperado = os.path.splitext(os.path.basename(caminho_corte))[0]
-            nome_bloco = dwg.blockstable.Name(dwg.blockstable.count - 1)
-            for idx_b in range(dwg.blockstable.count - 1, -1, -1):
-                cand_b = dwg.blockstable.Name(idx_b)
-                if cand_b.upper() == nome_esperado.upper():
-                    nome_bloco = cand_b
-                    break
-            dwg.draw.level = 0
-            dwg.draw.color = -1
-            dwg.draw.BlockInsert(nome_bloco, x_ins, y_ins, 1.0, 1.0, 0.0)
-            return True
+            return self._copiar_corte_explodido(dwg, caminho_corte, x_ins, y_ins) > 0
         except Exception:
             return False
+
+    def _copiar_corte_explodido(self, dwg: TQSDwg.Dwg, caminho_corte: str, dx: float, dy: float) -> int:
+        """
+        Copia o corte esquemático para a prancha SEMPRE explodido (elementos soltos, nunca
+        BlockInsert), transladado de (dx, dy). O iterador percorre o conteúdo de blocos e
+        objetos já em coordenadas globais, então só os marcadores de bloco/objeto são pulados.
+        Preserva nível, cor crua (-1 = cor do nível) e estilo. Retorna o nº de elementos copiados.
+        """
+        dwg_c = TQSDwg.Dwg(pedmv=0)
+        if dwg_c.file.Open(caminho_corte) != 0:
+            return 0
+        itens = []
+        it = dwg_c.iterator
+        it.Begin()
+        while True:
+            pos = it.GetElementReadPosition()
+            if pos:
+                el = it.elementName
+                if el in ("Linha", "Polyline", "Texto", "Circulo", "Arco"):
+                    item = {"tipo": el, "nivel": it.level, "cor": self._cor_crua(dwg_c, pos), "estilo": it.style}
+                    if el == "Linha":
+                        item["g"] = (it.x1, it.y1, it.x2, it.y2)
+                    elif el == "Polyline":
+                        item["g"] = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                    elif el == "Texto":
+                        # textAlignment não é lido: gera "ialintxt indefinido" no TQS aberto
+                        item["g"] = (it.x1, it.y1, it.textHeight, it.textAngle, it.text)
+                    elif el == "Circulo":
+                        item["g"] = (it.xc, it.yc, it.radius)
+                    else:
+                        item["g"] = (it.xc, it.yc, it.radius, it.startAngle, it.endAngle)
+                    itens.append(item)
+            if not it.Next():
+                break
+        dwg_c.file.Close()
+
+        for item in itens:
+            el, g = item["tipo"], item["g"]
+            dwg.draw.level = item["nivel"]
+            dwg.draw.color = item["cor"]
+            dwg.draw.style = item["estilo"]
+            if el == "Linha":
+                dwg.draw.Line(g[0] + dx, g[1] + dy, g[2] + dx, g[3] + dy)
+            elif el == "Polyline":
+                if len(g) < 2:
+                    continue
+                dwg.draw.PolyStart()
+                for x, y in g:
+                    dwg.draw.PolyEnterPoint(x + dx, y + dy)
+                dwg.draw.Polyline()
+            elif el == "Texto":
+                dwg.draw.Text(g[0] + dx, g[1] + dy, g[2], g[3], g[4])
+            elif el == "Circulo":
+                dwg.draw.Circle(g[0] + dx, g[1] + dy, g[2])
+            else:
+                dwg.draw.Arc(g[0] + dx, g[1] + dy, g[2], g[3], g[4])
+        dwg.draw.style = 0
+        return len(itens)
 
     def _auto_selecionar_e_desenhar_moldura(
         self,
@@ -1585,7 +1651,23 @@ class AlvenariaDwgBuilder:
         # -------------------------------------------------------------------------
         # 2. COLUNA TECNICA LATERAL (RESUMO DE MATERIAIS, LEGENDAS, NOTAS E DETALHES)
         # -------------------------------------------------------------------------
-        candidatos_laterais = [
+        # Guardrail 6: revisões oficiais (-Rxx, a mais recente primeiro) e "EP - ..." do próprio
+        # pavimento vêm antes das saídas automáticas sem revisão. Saídas automáticas já foram
+        # filtradas por uma rodada anterior: usá-las como fonte perde, a cada regeração, o que
+        # aquela rodada cortou (ex.: o miolo da legenda de blocos, sobrando só a borda e a sombra).
+        def _num_rev(nome: str) -> int:
+            m = re.search(r"-R(\d+)\.DWG$", nome.upper())
+            return int(m.group(1)) if m else -1
+
+        revisoes = sorted(
+            (f for f in os.listdir(pasta_pav)
+             if f.upper().startswith(("PRE_FOR_1AFIADA", "EP - PRE_FOR_1AFIADA"))
+             and f.upper().endswith(".DWG") and "BKP" not in f.upper()
+             and (_num_rev(f) >= 0 or f.upper().startswith("EP - "))),
+            key=lambda f: (_num_rev(f), os.path.getmtime(os.path.join(pasta_pav, f))),
+            reverse=True,
+        )
+        candidatos_laterais = [os.path.join(pasta_pav, f) for f in revisoes] + [
             os.path.join(pasta_pav, f"PRE_FOR_1aFIADA_{pavimento_nome}.DWG"),
             os.path.join(pasta_pav, f"PRE_FOR_1aFIADA_{pavimento_nome}-R00.DWG"),
             os.path.join(pasta_pav, "PRE_FOR_1aFIADA.DWG"),
@@ -1669,6 +1751,7 @@ class AlvenariaDwgBuilder:
                         if not it_l.Next():
                             break
                     dwg_lat.file.Close()
+                    itens_deste_arquivo = self._recortar_faixa_coluna(itens_deste_arquivo)
                     if len(itens_deste_arquivo) >= 10:
                         if modo_relativo:
                             bb = self._bbox_itens(itens_deste_arquivo)
@@ -1678,6 +1761,31 @@ class AlvenariaDwgBuilder:
                         break  # Carrega de um unico arquivo consistente!
 
         return {"laterais": elementos_laterais, "lajes_externas": elementos_lajes_externas}
+
+    @staticmethod
+    def _recortar_faixa_coluna(itens: List[Dict[str, Any]], folga: float = 100.0) -> List[Dict[str, Any]]:
+        """
+        Mantém só o que está inteiro na faixa da coluna técnica: a partir de ``folga`` à esquerda
+        do texto mais à esquerda da coluna. O filtro de entrada olha só o 1º ponto de cada
+        elemento, então cantos de moldura e linhas longas que começam na coluna e avançam para a
+        planta passavam (ex.: na R02 do 055, uma linha até a planta e um retângulo vermelho
+        encostado nela, que viravam uma moldura vazia na prancha nova).
+        """
+        xs_txt = [it["x1"] for it in itens if it["tipo"] == "Texto" and it.get("texto")]
+        if not xs_txt:
+            return itens
+        x_lim = min(xs_txt) - folga
+
+        def _xs(it):
+            if it["tipo"] == "Polyline" and it.get("pontos"):
+                return [p[0] for p in it["pontos"]]
+            if it["tipo"] in ("Linha", "Indefinido"):
+                return [it["x1"], it["x2"]]
+            if it["tipo"] == "Circulo":
+                return [it["xc"] - it["raio"]]
+            return [it["x1"]]
+
+        return [it for it in itens if min(_xs(it)) >= x_lim]
 
     def _inserir_coluna_lateral(
         self,
@@ -2210,7 +2318,7 @@ class AlvenariaDwgBuilder:
             max_altura=355.0,
         )
 
-        # 11. Insere CORTE ESQUEMATICO compilado como Bloco nativo unico
+        # 11. Insere CORTE ESQUEMATICO compilado, sempre explodido
         bloco_corte_inserido = False
         if p_corte and os.path.exists(p_corte):
             dwg_c = TQSDwg.Dwg(pedmv=0)
@@ -2227,13 +2335,7 @@ class AlvenariaDwgBuilder:
                     if not it_c.Next():
                         break
                 dwg_c.file.Close()
-                if c_bx[0] < 1e8 and dwg.draw.BlockLoadFromDwg(p_corte) == 0:
-                    nome_esp = os.path.splitext(os.path.basename(p_corte))[0]
-                    nome_bloco = dwg.blockstable.Name(dwg.blockstable.count - 1)
-                    for ib in range(dwg.blockstable.count - 1, -1, -1):
-                        if dwg.blockstable.Name(ib).upper() == nome_esp.upper():
-                            nome_bloco = dwg.blockstable.Name(ib)
-                            break
+                if c_bx[0] < 1e8:
                     # Centraliza horizontal e verticalmente na caixa do corte esquematico
                     c_w = c_bx[1] - c_bx[0]
                     c_h = c_bx[3] - c_bx[2]
@@ -2241,10 +2343,9 @@ class AlvenariaDwgBuilder:
                     box_y0, box_y1 = y_planta_min - 910.0, y_planta_min - 30.0
                     target_x = box_x0 + max(0.0, (box_x1 - box_x0 - c_w) / 2.0)
                     target_y = box_y0 + max(0.0, (box_y1 - box_y0 - c_h) / 2.0)
-                    dwg.draw.level = 0
-                    dwg.draw.color = -1
-                    dwg.draw.BlockInsert(nome_bloco, target_x - c_bx[0], target_y - c_bx[2], 1.0, 1.0, 0.0)
-                    bloco_corte_inserido = True
+                    bloco_corte_inserido = self._copiar_corte_explodido(
+                        dwg, p_corte, target_x - c_bx[0], target_y - c_bx[2]
+                    ) > 0
 
         dwg.file.Save()
         dwg.file.Close()
@@ -2260,7 +2361,7 @@ class AlvenariaDwgBuilder:
             "pavimento": pavimento,
             "escala": escala,
             "dx_fiada2": dx_fiada2,
-            "corte_como_bloco": bloco_corte_inserido,
+            "corte_explodido": bloco_corte_inserido,
             "elementos_purgados_1a": purg_1,
             "elementos_purgados_2a": purg_2,
             "total_lajes": total_lajes,

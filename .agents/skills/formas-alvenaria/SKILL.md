@@ -49,6 +49,7 @@ Para evitar contaminação de geometria, linhas duplicadas e conflitos visuais n
 * **Corte Esquemático de Resistências (Prismas/Blocos/Graute):**
   - **PROIBIÇÃO DE TEMPLATES NÃO COMPILADOS:** É terminantemente proibido inserir arquivos de template genéricos que contenham macros não compiladas (ex: `GERAIS\CORTE ESQUEMÁTICO.DWG` contendo `%Valor da cota`, `%Pavimento` ou `%COTA%`).
   - **PRIORIDADE DA FONTE REAL COMPILADA:** O corte esquemático deve vir sempre do arquivo compilado do próprio edifício com resistências reais calculadas (ex: `ESPACIAL\FOR_Corte Esquemático com Prismas.DWG`), garantindo correspondência exata do número de pavimentos e valores de fpk/fpb/fck da obra atual (nunca dados residuais de edifícios alheios).
+  - **SEMPRE EXPLODIDO:** O corte é copiado para a prancha elemento a elemento (linhas, polilinhas, textos, arcos, círculos soltos, com nível, cor crua e estilo do original). Nunca inserir o corte como bloco (`BlockLoadFromDwg` + `BlockInsert`).
   - **Enquadramento na Folha:** Deve ser inserido no quadrante lateral direito da prancha ($X \in [2250, 4100]$, $Y \in [-1500, 600]$), respeitando rigorosamente as margens da folha oficial (A0, A1, etc.) e sem colidir com as notas técnicas.
 
 ### 6. Auto-Proteção contra Leitura do Arquivo de Saída e Anti-Auto-Infecção
