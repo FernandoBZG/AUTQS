@@ -55,6 +55,11 @@ completo sem abrir o TQS: registra a revisão no `.CPL`, preenche o carimbo e pl
    - `acao="preencher"` aceita `variaveis={"_DISCIPLINA": "GEOMETRIA"}` para sobrescrever valores;
      `_FASE` sai automático pela fase do ID quando o carimbo copiado traz o nome de outra fase.
    - IDs com separador `-` (054-EST-PB-0601-...) ou `_` (055_PB_EST_101_...) são aceitos.
+   - Prancha que mudou de formato (ex.: EP em 180-50 → PB em 150-80): o formato do carimbo
+     anterior sai do envelope das linhas do `_CR` (vai de 0,0 à largura x altura da folha, casado
+     com o `PLANTAS.DAT`) e ele é lido com a moldura desse formato, para OBRA, CONTRATANTE,
+     endereço e `_PAVIMENTO` não se perderem. A janela do desenho no `.CPL` não é ajustada
+     automaticamente: se a checagem "Desenhos dentro da folha" falhar, ajuste formato/janela.
    - O `-Rnn.DXF` gerado é a base da descrição sugerida na revisão seguinte (contra os desenhos
      inalterados dá "REEMISSÃO SEM ALTERAÇÕES").
 5. **Conferir** (`acao="conferir"`): confere o `<ID>-Rnn.PDF` e, se houver, o `<ID>-Rnn.TXT`

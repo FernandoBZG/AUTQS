@@ -213,8 +213,14 @@ def _fase_do_carimbo(pl: PlantaCPL, regras: RegrasNomenclatura, atual: str) -> s
 
 
 def montar_valores(pl: PlantaCPL, regras: RegrasNomenclatura, variaveis: List[VariavelMoldura],
-                   sobrescrever: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """`sobrescrever`: valores dados pelo usuário (ex.: {"_DISCIPLINA": "GEOMETRIA"}), aplicados por último."""
+                   sobrescrever: Optional[Dict[str, str]] = None,
+                   caminho_edificio: Optional[str] = None) -> Dict[str, str]:
+    """
+    `sobrescrever`: valores dados pelo usuário (ex.: {"_DISCIPLINA": "GEOMETRIA"}), aplicados por último.
+    `caminho_edificio`: permite ler o carimbo anterior com a moldura do formato dele quando a
+    prancha mudou de formato (ex.: 180-50 da fase EP → 150-80 na PB); sem isso a leitura por
+    posição não acha nada e OBRA, CONTRATANTE, _PAVIMENTO etc. saem vazios.
+    """
     valores: Dict[str, str] = {}
 
     # 1) Último TXT de plotagem desta prancha (fallback para o que não estiver no carimbo)
@@ -228,7 +234,15 @@ def montar_valores(pl: PlantaCPL, regras: RegrasNomenclatura, variaveis: List[Va
     # 2) Carimbo preenchido anterior: traz as variáveis digitadas no editor (_FASE etc.)
     cr = _caminho_carimbo(pl)
     if cr and os.path.exists(cr):
-        for nome, valor in valores_do_carimbo_existente(cr, variaveis).items():
+        variaveis_cr = variaveis
+        if caminho_edificio:
+            formato_cr = formato_do_carimbo(cr, caminho_edificio)
+            if formato_cr and formato_cr.upper() != (pl.formato_folha or "").upper():
+                try:
+                    variaveis_cr = ler_variaveis_moldura(caminho_moldura(caminho_edificio, formato_cr))
+                except FileNotFoundError:
+                    pass
+        for nome, valor in valores_do_carimbo_existente(cr, variaveis_cr).items():
             if valor or nome not in valores:
                 valores[nome] = valor
 
@@ -258,12 +272,65 @@ def montar_valores(pl: PlantaCPL, regras: RegrasNomenclatura, variaveis: List[Va
     return valores
 
 
+def ler_formatos(caminho_edificio: str) -> List[Tuple[str, float, float]]:
+    """(nome, largura, altura) em cm de cada formato de folha do PLANTAS.DAT do edifício."""
+    caminho_dat = os.path.join(caminho_edificio, "PLANTAS.DAT")
+    if not os.path.exists(caminho_dat):
+        return []
+    with open(caminho_dat, "rb") as f:
+        linhas = [l.strip() for l in f.read().decode("cp1252", errors="replace").splitlines()]
+    formatos = []
+    for i, linha in enumerate(linhas[:-2]):
+        if linha != "----" or not linhas[i + 1]:
+            continue
+        try:
+            largura, altura = (float(v) for v in linhas[i + 2].split()[:2])
+        except ValueError:
+            continue
+        formatos.append((linhas[i + 1], largura, altura))
+    return formatos
+
+
+def _envelope_linhas(caminho_dwg: str) -> Optional[Tuple[float, float, float, float]]:
+    TQSDwg = _tqsdwg()
+    dwg = TQSDwg.Dwg(pedmv=0)
+    if dwg.file.Open(caminho_dwg) != 0:
+        return None
+    b = [1e9, -1e9, 1e9, -1e9]
+    it = dwg.iterator
+    it.Begin()
+    try:
+        while True:
+            if it.GetElementReadPosition() and it.elementName in ("Linha", "Polyline"):
+                for x, y in ((it.x1, it.y1), (it.x2, it.y2)):
+                    b = [min(b[0], x), max(b[1], x), min(b[2], y), max(b[3], y)]
+            if not it.Next():
+                break
+    finally:
+        dwg.file.Close()
+    return tuple(b) if b[0] < 1e8 else None
+
+
+def formato_do_carimbo(caminho_cr: str, caminho_edificio: str, tolerancia: float = 0.5) -> Optional[str]:
+    """
+    Formato da moldura de um carimbo preenchido. O _CR é a moldura do formato com as variáveis
+    trocadas, e as linhas da moldura vão de (0, 0) à largura x altura da folha.
+    """
+    env = _envelope_linhas(caminho_cr)
+    if not env:
+        return None
+    largura, altura = env[1] - env[0], env[3] - env[2]
+    candidatos = [(max(abs(w - largura), abs(h - altura)), nome) for nome, w, h in ler_formatos(caminho_edificio)]
+    candidatos = [c for c in candidatos if c[0] <= tolerancia]
+    return min(candidatos)[1] if candidatos else None
+
+
 def preencher_carimbo(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edificio: str,
                       destino: str, sobrescrever: Optional[Dict[str, str]] = None) -> Dict[str, object]:
     """Gera o carimbo preenchido em `destino` a partir da moldura do formato da prancha."""
     moldura = caminho_moldura(caminho_edificio, pl.formato_folha)
     variaveis = ler_variaveis_moldura(moldura)
-    valores = montar_valores(pl, regras, variaveis, sobrescrever)
+    valores = montar_valores(pl, regras, variaveis, sobrescrever, caminho_edificio)
 
     os.makedirs(os.path.dirname(destino) or ".", exist_ok=True)
     shutil.copy2(moldura, destino)

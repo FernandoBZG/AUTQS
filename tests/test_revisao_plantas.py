@@ -428,6 +428,49 @@ class TestCarimbo(unittest.TestCase):
         finally:
             shutil.rmtree(pasta, ignore_errors=True)
 
+    def test_ler_formatos_do_plantas_dat(self):
+        from src.skills.case_15_revisao_plantas import carimbo as cb
+        pasta = tempfile.mkdtemp(prefix="AUTQS_dat_")
+        try:
+            with open(os.path.join(pasta, "PLANTAS.DAT"), "wb") as f:
+                f.write("A1  \r\nCOMTABELA \r\n----\r\nA0      \r\n    118.90     84.10      1.00      2.50      1.00\r\n"
+                        "C:\\TQSW\\SUPORTE\\NGE\\MOLDURAS\\A0\r\n----\r\n150-80  \r\n"
+                        "    150.00     80.00      1.00      2.50      1.00\r\nC:\\X\\150-80\r\n".encode("cp1252"))
+            self.assertEqual(cb.ler_formatos(pasta), [("A0", 118.9, 84.1), ("150-80", 150.0, 80.0)])
+        finally:
+            shutil.rmtree(pasta, ignore_errors=True)
+
+    def test_troca_de_formato_mantem_valores_do_carimbo(self):
+        """
+        055 AE, 0601: a prancha EP é 180-50 e a PB passou a 150-80. O _CR copiado da EP está no
+        layout 180-50 e, lido com as posições da moldura 150-80, perdia OBRA, CONTRATANTE etc.
+        """
+        ed = r"C:\TQS\Flexinc - [055] Jardim Europa AE Ceramica"
+        cpl = os.path.join(ed, "PLANTAS", "055_PB_EST_601_TIP_1FI.CPL")
+        cr_ep = os.path.join(ed, "PLANTAS", "055_EP_EST_601_TIP_1FI_CR.DWG")
+        if not all(os.path.exists(p) for p in (cpl, cr_ep, os.path.join(ed, "PLANTAS.DAT"))):
+            self.skipTest("Arquivos do edifício 055 AE não disponíveis nesta máquina.")
+        from src.skills.case_15_revisao_plantas import carimbo as cb
+        pasta = tempfile.mkdtemp(prefix="AUTQS_fmt_")
+        try:
+            os.makedirs(os.path.join(pasta, "PLANTAS"))
+            shutil.copy2(os.path.join(ed, "PLANTAS.DAT"), pasta)
+            shutil.copy2(cpl, os.path.join(pasta, "PLANTAS"))
+            cr = os.path.join(pasta, "PLANTAS", "055_PB_EST_601_TIP_1FI_CR.DWG")
+            shutil.copy2(cr_ep, cr)   # como sai da troca de fase: carimbo da EP com o nome da PB
+            pl = ler_cpl(os.path.join(pasta, "PLANTAS", "055_PB_EST_601_TIP_1FI.CPL"))
+            self.assertEqual(pl.formato_folha, "150-80")
+            self.assertEqual(cb.formato_do_carimbo(cr, pasta), "180-50")
+            variaveis = cb.ler_variaveis_moldura(cb.caminho_moldura(pasta, "150-80"))
+            valores = cb.montar_valores(pl, ler_nmcarq(ed), variaveis, caminho_edificio=pasta)
+            self.assertEqual(valores.get("TITEDI"), "JARDIM EUROPA")
+            self.assertEqual(valores.get("TITCLI"), "FLEX EMPREENDIMENTOS SPE")
+            self.assertTrue(valores.get("ENDERECO_OBRA"))
+            self.assertEqual(valores.get("_PAVIMENTO"), "PAVIMENTO TIPO")
+            self.assertEqual(valores.get("_FASE"), "PROJETO BÁSICO")
+        finally:
+            shutil.rmtree(pasta, ignore_errors=True)
+
 
 class TestPlotagem(unittest.TestCase):
     ED = r"C:\TQS\Flexinc - [054] Visconde do Herval AE"
