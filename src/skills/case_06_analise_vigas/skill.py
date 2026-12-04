@@ -34,7 +34,9 @@ class AnaliseVigasSkill(BaseSkill):
             "dimensionamento à flexão e compressão diagonal de bielas (Vsd vs VRd2) "
             "das vigas do edifício no CAD/TQS V25. Identifica rupturas de biela, "
             "bitolas sentinelas de 50mm, vãos curtos espúrios (<60cm), armaduras pesadas "
-            "e propõe redimensionamento de seções de concreto."
+            "e propõe redimensionamento de seções de concreto. Também verifica a seção pelos "
+            "esforços (Md x Md,lim, x/d), classifica cada viga como subdimensionada, no limite, "
+            "adequada ou hiperdimensionada, sugere nova seção (bw x h) e analisa a flecha (f x f_adm, L/f)."
         )
 
     def executar(

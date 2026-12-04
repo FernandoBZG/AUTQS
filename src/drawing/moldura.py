@@ -117,6 +117,110 @@ def selecionar_formato(
     return min(candidatos, key=lambda c: c[1] * c[2])
 
 
+DIST_MIN_ESCALA = 2.0  # distância mínima entre elementos = 2 x escala (1:50 -> 100 unidades)
+
+
+def _rects_se_cruzam(a, b, folga: float) -> bool:
+    """Retângulos (x1, x2, y1, y2) mais próximos que ``folga`` (ou sobrepostos)."""
+    return not (a[1] + folga <= b[0] or b[1] + folga <= a[0] or a[3] + folga <= b[2] or b[3] + folga <= a[2])
+
+
+def _disposicoes(planta: Tuple[float, float, float, float], blocos, gap: float):
+    """
+    Gera disposições dos blocos em torno da planta: cada bloco vai ABAIXO (em fileira, alinhado à
+    esquerda da planta) ou à DIREITA (em coluna, alinhado ao topo da planta), em todas as ordens.
+    Devolve listas de {nome: retângulo} já sem conflito entre si (distância >= gap).
+    """
+    from itertools import permutations, product
+
+    px1, px2, py1, py2 = planta
+    vistos = set()
+    for lados in product("bd", repeat=len(blocos)):
+        for ordem in permutations(range(len(blocos))):
+            x_fil, y_col = px1, py2
+            rects = {}
+            for i in ordem:
+                nome, w, h = blocos[i]
+                if lados[i] == "b":
+                    rects[nome] = (x_fil, x_fil + w, py1 - gap - h, py1 - gap)
+                    x_fil += w + gap
+                else:
+                    rects[nome] = (px2 + gap, px2 + gap + w, y_col - h, y_col)
+                    y_col -= h + gap
+            chave = tuple(sorted((n, round(r[0], 3), round(r[2], 3)) for n, r in rects.items()))
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            todos = [planta] + list(rects.values())
+            if any(_rects_se_cruzam(todos[i], todos[j], gap - 1e-6)
+                   for i in range(len(todos)) for j in range(i + 1, len(todos))):
+                continue
+            yield rects
+
+
+def empacotar_layout(
+    planta: Tuple[float, float, float, float],
+    blocos: Iterable[Tuple[str, float, float]],
+    escala: int,
+    catalogo: Optional[Iterable[Tuple[str, float, float]]] = None,
+) -> Optional[dict]:
+    """
+    Escolhe, ao mesmo tempo, a disposição dos blocos (corte, coluna técnica...) em torno da planta
+    e a menor folha do catálogo, para deixar o MENOR espaço em branco possível na prancha.
+
+    - ``planta``: retângulo (x1, x2, y1, y2) fixo, em unidades de desenho;
+    - ``blocos``: (nome, largura, altura) dos demais elementos, posicionáveis;
+    - distância mínima entre quaisquer elementos = ``DIST_MIN_ESCALA * escala``; a mesma distância
+      vale entre o conteúdo e a área do selo, e metade dela entre o conteúdo e a margem da folha;
+    - o selo (canto inferior direito) nunca é invadido.
+
+    Critério: menor área de papel; no empate, menor retângulo envolvente. Devolve
+    {"formato", "wp", "hp", "x0", "y0", "rects": {nome: (x1, x2, y1, y2)}} (coordenadas absolutas)
+    ou None se nada couber.
+    """
+    gap = DIST_MIN_ESCALA * escala
+    blocos = list(blocos)
+    catalogo = sorted(catalogo or CATALOGO_MOLDURAS_TQS, key=lambda c: c[1] * c[2])
+    melhor = None
+    for rects in _disposicoes(planta, blocos, gap):
+        todos = [planta] + list(rects.values())
+        bx1, bx2 = min(r[0] for r in todos), max(r[1] for r in todos)
+        by1, by2 = min(r[2] for r in todos), max(r[3] for r in todos)
+        bw, bh = bx2 - bx1, by2 - by1
+        chave_bbox = bw * bh
+        for nome, wp, hp in catalogo:
+            if melhor and wp * hp > melhor[0][0]:
+                break  # catálogo ordenado por área: nada melhor daqui para frente
+            w, h = wp * escala, hp * escala
+            ux1, ux2 = MARGEM_ESQ_CM * escala + gap / 2, w - MARGEM_CM * escala - gap / 2
+            uy1, uy2 = MARGEM_CM * escala + gap / 2, h - MARGEM_CM * escala - gap / 2
+            if bw > ux2 - ux1 or bh > uy2 - uy1:
+                continue
+            selo = (
+                w - MARGEM_CM * escala - SELO_LARGURA_CM * escala, w - MARGEM_CM * escala,
+                MARGEM_CM * escala, (MARGEM_CM + SELO_ALTURA_CM) * escala,
+            )
+            xs = [(ux1 + ux2 - bw) / 2, ux1, ux2 - bw]
+            ys = [(uy1 + uy2 - bh) / 2, uy2 - bh, uy1]
+            for lx in xs:
+                for ly in ys:
+                    if any(_rects_se_cruzam(
+                            (r[0] - bx1 + lx, r[1] - bx1 + lx, r[2] - by1 + ly, r[3] - by1 + ly), selo, gap - 1e-6)
+                           for r in todos):
+                        continue
+                    chave = (wp * hp, chave_bbox)
+                    if melhor is None or chave < melhor[0]:
+                        melhor = (chave, {
+                            "formato": nome, "wp": wp, "hp": hp,
+                            "x0": bx1 - lx, "y0": by1 - ly, "rects": dict(rects),
+                        })
+                    break
+                else:
+                    continue
+                break
+    return melhor[1] if melhor else None
+
+
 def posicao_centralizada(
     bounds_conteudo: Tuple[float, float, float, float], wp: float, hp: float, escala: int
 ) -> Tuple[float, float]:
