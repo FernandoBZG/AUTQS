@@ -57,6 +57,20 @@ print(f"Arquivo gerado: {resultado['caminho_geo']}")
 print(f"Vigas auditadas: {resultado['auditoria']['total_vigas']}")
 ```
 
+### Parâmetros para pavimentos sem GEO próprio e pranchas com várias plantas
+- `caminho_referencia`: prancha de onde vêm moldura, título e notas. Exemplo: o GEO de outro pavimento ou edifício do mesmo projeto.
+- `geo_dwg_nome`: nome do GEO gerado. Sem ele, o fluxo regrava o primeiro `GEO*.DWG` da pasta, inclusive sobras de edifício clonado.
+  - Evite nomes com `_R` ou `-R` (ex.: `GEO_RESERV`), que o fluxo confunde com revisão.
+- `deslocamento=(0, 0)`: posição da estrutura em relação à moldura, quando a referência é de outro pavimento. O deslocamento calculado pelos rótulos só vale para o mesmo pavimento.
+- `titulo`: texto do título (nível 222), ex.: `"GEOMETRIA - COBERTURA"`.
+  - O cabeçalho provisório do FOR ("Planta …" + "Escala 1:nn") sai em qualquer posição.
+  - Cor igual à do nível vira -1.
+- `plantas_adicionais=[{"caminho_for": ..., "titulo": ...}]`: outras plantas logo abaixo da planta do pavimento, nas mesmas coordenadas X. Exemplo: piso + cobertura do reservatório.
+  - A pilha fica centrada na moldura e cada planta ganha seu título.
+  - As adicionais entram explodidas.
+  - Com `ligar_pilares=True`, um tracejado no nível 211 (tracejado na tabela, sem uso no `DESFOR.DAT`) liga cada prumada de pilares comuns, quando o caminho está livre.
+  - Para regerar essa prancha, passe `plantas_adicionais` de novo. Sem ele, o GEO combinado vira referência e a planta de baixo some.
+
 ### Validações de Qualidade Automáticas
 O método `validar()` garante:
 1. Existência física do arquivo `GEO_*.DWG` com tamanho válido (> 10 KB).

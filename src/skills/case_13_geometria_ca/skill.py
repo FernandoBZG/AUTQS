@@ -111,6 +111,11 @@ class GeometriaCASkill(BaseSkill):
                 caminho_referencia=kwargs.get("caminho_referencia") or None,
                 contrapiso_referencia=kwargs.get("contrapiso_referencia") or None,
                 contrapiso_espessura=kwargs.get("contrapiso_espessura"),
+                geo_dwg_nome=kwargs.get("geo_dwg_nome") or None,
+                deslocamento=kwargs.get("deslocamento"),
+                titulo=kwargs.get("titulo") or None,
+                plantas_adicionais=kwargs.get("plantas_adicionais") or None,
+                ligar_pilares=kwargs.get("ligar_pilares", True),
             )
             resultado["edificio"] = os.path.basename(caminho_ed)
             resultado["pavimento"] = nome_pav_resolvido

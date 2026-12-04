@@ -27,6 +27,22 @@ Y_ESTRUTURA = -2350.0
 X_NOTAS = 16200.0
 
 
+def _extensao_moldura(TQSDwg: Any, caminho: str) -> Optional[Tuple[float, float, float, float]]:
+    """Retângulo envolvente das linhas da moldura (nível 100), ou None se não houver."""
+    dwg = TQSDwg.Dwg()
+    dwg.file.Open(caminho)
+    it = dwg.iterator
+    it.Begin()
+    e = [1e18, 1e18, -1e18, -1e18]
+    while True:
+        if it.GetElementReadPosition() and it.level == 100 and it.elementName == "Linha":
+            e = [min(e[0], it.x1, it.x2), min(e[1], it.y1, it.y2), max(e[2], it.x1, it.x2), max(e[3], it.y1, it.y2)]
+        if not it.Next():
+            break
+    dwg.file.Close()
+    return tuple(e) if e[0] < e[2] else None
+
+
 def _offset_moldura(TQSDwg: Any, caminho: str) -> Tuple[float, float]:
     """Quanto a moldura (canto inferior esquerdo das linhas do nível 100) está deslocada da padrão."""
     dwg = TQSDwg.Dwg()
@@ -493,6 +509,229 @@ def inserir_contrapiso(dwg: Any, na_estrutura, marcas_ref, espessura: Optional[f
     }
 
 
+# ------------------------------------------------- várias plantas na mesma prancha
+NIVEIS_PILAR = (2, 3, 4)   # contorno dos pilares que nascem / continuam / morrem (DESFOR.DAT)
+NIVEL_LIGACAO = 211        # tracejado (estilo 1) na tabela de níveis e sem uso no DESFOR.DAT
+FOLGA_PLANTAS = 400.0      # espaço entre plantas empilhadas (cm; 8 mm na escala 1:50)
+
+
+def _cabecalho_tqs(textos) -> set:
+    """Índices do cabeçalho provisório: "Planta <pav>" (222) e o "Escala 1:nn" (221) logo abaixo."""
+    idx = set()
+    for i, t in textos:
+        if t["l"] == 222 and t["g"][4].startswith("Planta "):
+            idx.add(i)
+            for j, s in textos:
+                if s["l"] == 221 and s["g"][4].startswith("Escala 1:") and \
+                        abs(s["g"][0] - t["g"][0]) < 1.0 and 0.0 < t["g"][1] - s["g"][1] < 60.0:
+                    idx.add(j)
+    return idx
+
+
+def _pilares_da_planta(itens) -> Dict[str, Tuple[float, float, float, float]]:
+    """Contorno de cada pilar pelo nome, associando o título (nível 9) à posição padrão do TQS."""
+    import re
+    rects = []
+    for e in itens:
+        if e["t"] == "Polyline" and e["l"] in NIVEIS_PILAR and len(e["g"]) >= 4:
+            p = e["g"]
+            if abs(p[0][0] - p[-1][0]) < 1e-6 and abs(p[0][1] - p[-1][1]) < 1e-6:
+                xs = [q[0] for q in p]
+                ys = [q[1] for q in p]
+                rects.append((min(xs), min(ys), max(xs), max(ys)))
+    pilares: Dict[str, Tuple[float, float, float, float]] = {}
+    for e in itens:
+        if e["t"] != "Texto" or e["l"] != 9 or abs(e["g"][3]) > 0.01:
+            continue
+        nome = e["g"][4].strip()
+        if not re.fullmatch(r"P\d+[A-Z]?", nome) or nome in pilares or not rects:
+            continue
+        x, y, h = e["g"][0], e["g"][1], e["g"][2]
+        topo = y + ALTURA_UTIL * h
+        padrao = [r for r in rects if abs(r[2] + FOLGA_ROTULO - x) < 0.5 and -3.0 * h < r[1] - topo < 3.0 * h]
+        cands = padrao or rects
+        pilares[nome] = min(cands, key=lambda r: (max(r[0] - x, x - r[2], 0.0) ** 2 + max(r[1] - topo, y - r[3], 0.0) ** 2))
+    return pilares
+
+
+def ler_planta(TQSDwg: Any, caminho: str) -> Dict[str, Any]:
+    """
+    Planta de um FOR para pôr em outra prancha: primitivas com nível, cor e estilo crus
+    (blocos percorridos por dentro, em coordenadas globais), inserções de bloco de 1º nível,
+    extensão sem o cabeçalho provisório e contornos dos pilares por nome.
+    """
+    import tempfile
+    fd, tmp = tempfile.mkstemp(suffix=".DWG", prefix="geopl_")
+    os.close(fd)
+    shutil.copy2(caminho, tmp)  # caminho longo é lido de forma inconsistente pelo TQSDwg
+    itens: List[Dict[str, Any]] = []
+    blocos: List[Dict[str, Any]] = []
+    try:
+        dwg = TQSDwg.Dwg()
+        dwg.file.Open(tmp)
+        it = dwg.iterator
+        it.blockReadDelimiterMode = 1
+        it.Begin()
+        pilha: List[str] = []
+        while True:
+            pos = it.GetElementReadPosition()
+            if pos:
+                el = it.elementName
+                if el == "Bloco":
+                    if not pilha:
+                        blocos.append({"nome": it.blockName, "l": it.level, "cor": _cor_crua(dwg, pos),
+                                       "x": it.x1, "y": it.y1, "ex": it.xScale, "ey": it.yScale,
+                                       "ang": it.insertAngle})
+                    pilha.append(it.blockName)
+                elif el == "Fim de bloco":
+                    if pilha:
+                        pilha.pop()
+                elif el in ("Linha", "Polyline", "Texto", "Circulo", "Arco"):
+                    try:
+                        cor, _, est, _ = dwg.edit._Edit__LerAtribElem(pos)
+                    except Exception:
+                        cor, est = -1, -1
+                    e = {"t": el, "l": it.level, "cor": cor, "est": est,
+                         "bloco": len(blocos) - 1 if pilha else None}
+                    if el == "Linha":
+                        e["g"] = (it.x1, it.y1, it.x2, it.y2)
+                    elif el == "Polyline":
+                        e["g"] = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                        e["fill"] = it.isFilled
+                    elif el == "Texto":
+                        # textAlignment não é lido ("ialintxt indefinido" no TQS aberto): o FOR usa à esquerda
+                        e["g"] = (it.x1, it.y1, it.textHeight, it.textAngle, it.text)
+                    elif el == "Circulo":
+                        e["g"] = (it.xc, it.yc, it.radius)
+                    else:
+                        e["g"] = (it.xc, it.yc, it.radius, it.startAngle, it.endAngle)
+                    itens.append(e)
+            if not it.Next():
+                break
+        dwg.file.Close()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+    cab = _cabecalho_tqs([(i, e) for i, e in enumerate(itens) if e["t"] == "Texto"])
+    for i in cab:
+        itens[i]["cabecalho"] = True
+    ext = [1e18, 1e18, -1e18, -1e18]
+    for e in itens:
+        if e.get("cabecalho"):
+            continue
+        for x0, y0, x1, y1 in _caixas_elemento(e):
+            ext = [min(ext[0], x0), min(ext[1], y0), max(ext[2], x1), max(ext[3], y1)]
+    return {"caminho": caminho, "itens": itens, "blocos": blocos, "extensao": tuple(ext),
+            "pilares": _pilares_da_planta([e for e in itens if not e.get("cabecalho")]),
+            "cabecalho": [itens[i]["g"][4] for i in sorted(cab)]}
+
+
+def _caixas_elemento(e, dx: float = 0.0, dy: float = 0.0) -> List[Tuple[float, float, float, float]]:
+    """Retângulos que o elemento ocupa (segmentos de linha viram retângulos achatados)."""
+    g = e["g"]
+    if e["t"] == "Linha":
+        return [(min(g[0], g[2]) + dx, min(g[1], g[3]) + dy, max(g[0], g[2]) + dx, max(g[1], g[3]) + dy)]
+    if e["t"] == "Polyline":
+        return [(min(a[0], b[0]) + dx, min(a[1], b[1]) + dy, max(a[0], b[0]) + dx, max(a[1], b[1]) + dy)
+                for a, b in zip(g, g[1:])] or [(g[0][0] + dx, g[0][1] + dy, g[0][0] + dx, g[0][1] + dy)]
+    if e["t"] in ("Circulo", "Arco"):
+        return [(g[0] - g[2] + dx, g[1] - g[2] + dy, g[0] + g[2] + dx, g[1] + g[2] + dy)]
+    c = _caixa_texto(g[0], g[1], g[2], g[3], len(g[4]))
+    return [(c[0] + dx, c[1] + dy, c[2] + dx, c[3] + dy)]
+
+
+def desenhar_planta(dwg: Any, planta: Dict[str, Any], dx: float, dy: float) -> Dict[str, int]:
+    """
+    Copia a planta transladada de (dx, dy), sem o cabeçalho provisório, com os blocos
+    explodidos: um bloco de mesmo nome na prancha pode ter outro conteúdo (ex.: o $DESNIV
+    traz a cota do nível). Nível, cor e estilo crus do FOR (-1 = do nível); poligonal
+    preenchida continua preenchida.
+    """
+    n = 0
+    for e in planta["itens"]:
+        if e.get("cabecalho"):
+            continue
+        g = e["g"]
+        dwg.draw.level = e["l"]
+        dwg.draw.color = e["cor"]
+        dwg.draw.style = e["est"]
+        if e["t"] == "Linha":
+            dwg.draw.Line(g[0] + dx, g[1] + dy, g[2] + dx, g[3] + dy)
+        elif e["t"] == "Polyline":
+            if len(g) < 2:
+                continue
+            dwg.draw.PolyEnterXY([[p[0] + dx, p[1] + dy] for p in g])
+            if e.get("fill"):
+                dwg.draw.PolylineFilled()
+            else:
+                dwg.draw.Polyline()
+        elif e["t"] == "Texto":
+            dwg.draw.Text(g[0] + dx, g[1] + dy, g[2], g[3], g[4])
+        elif e["t"] == "Circulo":
+            dwg.draw.Circle(g[0] + dx, g[1] + dy, g[2])
+        else:
+            dwg.draw.Arc(g[0] + dx, g[1] + dy, g[2], g[3], g[4])
+        n += 1
+    return {"elementos": n, "blocos_explodidos": len(planta["blocos"])}
+
+
+def ligacoes_pilares(planta_a: Dict[str, Any], dya: float, planta_b: Dict[str, Any], dyb: float,
+                     tol: float = 1.0) -> List[Dict[str, Any]]:
+    """
+    Linhas verticais que ligam, entre duas plantas empilhadas (A acima de B, mesmas
+    coordenadas X), os pilares que existem nas duas na mesma posição. Uma linha por
+    prumada: da face inferior do pilar mais baixo da prumada em A à face superior do
+    mais alto em B. A prumada só é ligada se a linha não cruza nenhum outro elemento
+    das plantas (descontados os dois pilares das pontas).
+    """
+    comuns = []
+    for nome, ra in planta_a["pilares"].items():
+        rb = planta_b["pilares"].get(nome)
+        if rb and all(abs(u - v) < tol for u, v in zip(ra, rb)):
+            comuns.append((nome, ra))
+    prumadas: List[List[Tuple[str, Tuple[float, float, float, float]]]] = []
+    for nome, r in sorted(comuns, key=lambda c: (c[1][0] + c[1][2]) / 2.0):
+        xc = (r[0] + r[2]) / 2.0
+        if prumadas and abs((prumadas[-1][0][1][0] + prumadas[-1][0][1][2]) / 2.0 - xc) < tol:
+            prumadas[-1].append((nome, r))
+        else:
+            prumadas.append([(nome, r)])
+
+    # (caixa, é contorno de pilar?): encostar na face de um pilar vizinho não é cruzar
+    obst = [(c, e["l"] in NIVEIS_PILAR) for e in planta_a["itens"] if not e.get("cabecalho")
+            for c in _caixas_elemento(e, 0.0, dya)] + \
+           [(c, e["l"] in NIVEIS_PILAR) for e in planta_b["itens"] if not e.get("cabecalho")
+            for c in _caixas_elemento(e, 0.0, dyb)]
+    encosto = 0.5  # cm
+
+    linhas = []
+    for pr in prumadas:
+        xc = sum((r[0] + r[2]) / 2.0 for _, r in pr) / len(pr)
+        na, ra = min(pr, key=lambda c: c[1][1])   # mais baixo em A
+        nb, rb = max(pr, key=lambda c: c[1][3])   # mais alto em B
+        y1, y2 = ra[1] + dya, rb[3] + dyb
+        if y1 <= y2:
+            continue
+        pa = (ra[0], ra[1] + dya, ra[2], ra[3] + dya)
+        pb = (rb[0], rb[1] + dyb, rb[2], rb[3] + dyb)
+        cruza = []
+        for c, de_pilar in obst:
+            if de_pilar:
+                na_faixa = c[0] + encosto < xc < c[2] - encosto
+            else:
+                na_faixa = c[0] - encosto <= xc <= c[2] + encosto  # linha sobre linha também conta
+            if na_faixa and c[1] < y1 - tol and c[3] > y2 + tol:
+                dentro = lambda p: p[0] - tol <= c[0] and c[2] <= p[2] + tol and p[1] - tol <= c[1] and c[3] <= p[3] + tol
+                if not (dentro(pa) or dentro(pb)):
+                    cruza.append(c)
+        linhas.append({"x": round(xc, 1), "y1": round(y1, 1), "y2": round(y2, 1), "de": na, "ate": nb,
+                       "pilares": [n for n, _ in pr], "ligada": not cruza})
+    return linhas
+
+
 class CAGeometryBuilder:
     """
     Construtor e montador executivo de pranchas de Geometria de Concreto Armado (TQS CA).
@@ -518,6 +757,11 @@ class CAGeometryBuilder:
         deslocamento: Optional[Tuple[float, float]] = None,
         contrapiso_referencia: Optional[str] = None,
         contrapiso_espessura: Optional[float] = None,
+        titulo: Optional[str] = None,
+        plantas_adicionais: Optional[List[Dict[str, Any]]] = None,
+        ligar_pilares: bool = True,
+        nivel_ligacao: int = NIVEL_LIGACAO,
+        folga_plantas: float = FOLGA_PLANTAS,
     ) -> Dict[str, Any]:
         """
         Executa a montagem completa da geometria executiva do pavimento:
@@ -533,6 +777,18 @@ class CAGeometryBuilder:
         recebem de novo "CA" / "h=..". ``contrapiso_referencia`` usa outra prancha (ex.: a
         última revisão) como fonte dessas marcas; ``contrapiso_espessura`` sem marcas na
         referência põe "CA" / "h=<esp>" em todos os X.
+
+        ``titulo`` troca o texto do título executivo (nível 222) copiado da referência, para
+        quando a referência é a prancha de outro pavimento (ex.: "GEOMETRIA - COBERTURA").
+
+        ``plantas_adicionais`` (``[{"caminho_for": ..., "titulo": ...}, ...]``) põe outras
+        plantas na mesma prancha, empilhadas logo abaixo da planta do pavimento, com as mesmas
+        coordenadas X (o modelo do edifício é um só). A planta do pavimento fica intacta; as
+        adicionais entram copiadas (blocos já conhecidos reinseridos, os demais explodidos).
+        A pilha é centrada na altura da moldura (``deslocamento`` só define o X), cada planta
+        recebe o título da referência alinhado ao seu topo e, com ``ligar_pilares``, uma linha
+        tracejada (nível ``nivel_ligacao``, estilo e cor do nível) liga cada prumada de
+        pilares comuns entre plantas vizinhas quando o caminho entre elas está livre.
         """
         if not os.path.exists(pasta_pavimento):
             raise FileNotFoundError(f"Pasta do pavimento não encontrada: {pasta_pavimento}")
@@ -600,6 +856,45 @@ class CAGeometryBuilder:
             pontos_casados = -1
         elif tmp_ref:
             dx, dy, pontos_casados = calcular_deslocamento(self.TQSDwg, tmp_ref, caminho_for, ox, oy)
+
+        # 1a. Várias plantas: a do pavimento no topo e as adicionais logo abaixo, a pilha
+        #     centrada na altura da moldura da referência.
+        plantas: List[Dict[str, Any]] = []
+        if plantas_adicionais:
+            if not tmp_ref:
+                raise FileNotFoundError("Várias plantas na prancha exigem uma prancha de referência (moldura).")
+            mold = _extensao_moldura(self.TQSDwg, tmp_ref)
+            if mold is None:
+                raise ValueError(f"A referência não tem moldura (nível 100): {caminho_ref}")
+            base = ler_planta(self.TQSDwg, caminho_for)
+            base["titulo"] = titulo
+            plantas = [base]
+            for pa in plantas_adicionais:
+                if not os.path.isfile(pa["caminho_for"]):
+                    raise FileNotFoundError(f"FOR da planta adicional não encontrado: {pa['caminho_for']}")
+                p = ler_planta(self.TQSDwg, pa["caminho_for"])
+                p["titulo"] = pa.get("titulo")
+                plantas.append(p)
+            alturas = [p["extensao"][3] - p["extensao"][1] for p in plantas]
+            altura_pilha = sum(alturas) + folga_plantas * (len(plantas) - 1)
+            topo_ref = mold[3] - ((mold[3] - mold[1]) - altura_pilha) / 2.0
+            dx = float(deslocamento[0]) if deslocamento is not None else 0.0
+            dy = topo_ref - base["extensao"][3]
+            pontos_casados = -1
+            topo = base["extensao"][3]  # coordenadas do GEO = do FOR do pavimento
+            for p, h in zip(plantas, alturas):
+                p["dy"] = topo - p["extensao"][3]
+                p["topo"] = topo
+                topo -= h + folga_plantas
+
+        # Planta (sem notas, título e moldura): numa prancha só a faixa abaixo das notas;
+        # com várias plantas, tudo à esquerda da coluna de notas.
+        if plantas:
+            def na_estrutura(x, y):
+                return x + dx < X_NOTAS + ox
+        else:
+            def na_estrutura(x, y):
+                return y + dy < Y_ESTRUTURA + oy
 
         # 2. Coleta de elementos de prancha (Moldura, Título, Notas) da prancha de referência
         moldura_elems = []
@@ -688,6 +983,7 @@ class CAGeometryBuilder:
         it_g.Begin()
         to_erase = []
         ja_no_for = set()  # elementos do FOR que caem na faixa de notas não são recopiados
+        planta_hdr, escala_hdr = [], []  # cabeçalho do TQS: "Planta <pav>" (222) + "Escala 1:nn" (221)
         while True:
             pos = it_g.GetElementReadPosition()
             if pos:
@@ -697,40 +993,103 @@ class CAGeometryBuilder:
                     if g is not None:
                         ja_no_for.add((nome_g, it_g.level, _cor_crua(dwg_geo, pos), g))
                 txt = getattr(it_g, "text", "")
+                if nome_g == "Texto":
+                    if it_g.level == 222 and txt.startswith("Planta "):
+                        planta_hdr.append((pos, it_g.x1, it_g.y1))
+                    elif it_g.level == 221 and txt.startswith("Escala 1:"):
+                        escala_hdr.append((pos, it_g.x1, it_g.y1))
                 xr, yr = it_g.x1 + dx, it_g.y1 + dy
-                if any(k in txt for k in ["Planta PISO", "Escala 1:50", "00-PISO", "01-PISO", "02-PISO", "03-PISO"]) and xr < 11000 + ox and yr >= -2450 + oy:
+                if plantas:
+                    pass  # com várias plantas o cabeçalho sai só pelo par "Planta"/"Escala" abaixo
+                elif any(k in txt for k in ["Planta PISO", "Escala 1:50", "00-PISO", "01-PISO", "02-PISO", "03-PISO"]) and xr < 11000 + ox and yr >= -2450 + oy:
                     to_erase.append(pos)
                 elif 8600 + ox <= xr <= 9250 + ox and -3360 + oy <= yr <= -3200 + oy:
                     to_erase.append(pos)
             if not it_g.Next():
                 break
 
+        # O cabeçalho provisório do FOR sai em qualquer posição (os limites acima só pegam o
+        # dos pavimentos "PISO ..." na posição da prancha padrão): "Planta <pav>" no nível 222
+        # e o "Escala 1:nn" do nível 221 logo abaixo dele.
+        for p_pl, x_pl, y_pl in planta_hdr:
+            to_erase.append(p_pl)
+            for p_es, x_es, y_es in escala_hdr:
+                if abs(x_es - x_pl) < 1.0 and 0.0 < y_pl - y_es < 60.0:
+                    to_erase.append(p_es)
+        to_erase = sorted(set(to_erase))
+
         for p in reversed(to_erase):
             dwg_geo.edit.Erase(p)
 
-        # 5. Inserir elementos de prancha, transladados para as coordenadas do FOR
+        # 5. Inserir elementos de prancha, transladados para as coordenadas do FOR.
+        # Cor igual à do nível na tabela do GEO é a cor do nível "congelada" (uma execução
+        # antiga gravava iterator.color): volta a ser -1, que é o mesmo visual.
+        _tab_cores: Dict[int, int] = {}
+
+        def _cor(nivel: int, cor: int) -> int:
+            if cor == -1:
+                return -1
+            if nivel not in _tab_cores:
+                try:
+                    _tab_cores[nivel] = dwg_geo.levelstable.GetColor(nivel)
+                except Exception:
+                    _tab_cores[nivel] = None
+            return -1 if cor == _tab_cores[nivel] else cor
+
         if moldura_elems:
             dwg_geo.draw.level = 100
             for m in moldura_elems:
-                dwg_geo.draw.color = m[1]
+                dwg_geo.draw.color = _cor(100, m[1])
                 dwg_geo.draw.style = m[2]
                 if m[0] == "Linha":
                     dwg_geo.draw.Line(m[3] - dx, m[4] - dy, m[5] - dx, m[6] - dy)
                 elif m[0] == "Texto":
                     dwg_geo.draw.Text(m[3] - dx, m[4] - dy, m[5], m[6], m[7])
 
+        # Título: uma vez (prancha de uma planta) ou um por planta, com o topo das letras do
+        # título (nível 222) no topo da planta e o resto do bloco (ESCALA...) junto.
+        grupos_titulo = [(0.0, titulo)]
+        if plantas and title_elems:
+            t222 = next((t for t in title_elems if t[1] == 222), None)
+            if t222 is not None:
+                y222 = t222[5] - dy
+                grupos_titulo = [(p["topo"] - ALTURA_UTIL * t222[6] - y222, p.get("titulo")) for p in plantas]
         if title_elems:
-            for t in title_elems:
-                dwg_geo.draw.level = t[1]
-                dwg_geo.draw.color = t[2]
-                dwg_geo.draw.style = t[3]
-                dwg_geo.draw.Text(t[4] - dx, t[5] - dy, t[6], t[7], t[8])
+            for ty, texto_222 in grupos_titulo:
+                for t in title_elems:
+                    dwg_geo.draw.level = t[1]
+                    dwg_geo.draw.color = _cor(t[1], t[2])
+                    dwg_geo.draw.style = t[3]
+                    texto = texto_222 if (texto_222 and t[1] == 222) else t[8]
+                    dwg_geo.draw.Text(t[4] - dx, t[5] - dy + ty, t[6], t[7], texto)
+
+        # Plantas adicionais e linhas de ligação entre as prumadas de pilares
+        copia_plantas, ligacoes = [], []
+        for p in plantas[1:]:
+            r = desenhar_planta(dwg_geo, p, 0.0, p["dy"])
+            r.update({"for": p["caminho"], "dy": round(p["dy"], 1), "titulo": p.get("titulo"),
+                      "cabecalho_removido": p["cabecalho"]})
+            copia_plantas.append(r)
+        if plantas and ligar_pilares:
+            try:
+                estilo_nivel = dwg_geo.levelstable.GetStyle(nivel_ligacao)
+            except Exception:
+                estilo_nivel = -1
+            dwg_geo.draw.level = nivel_ligacao
+            dwg_geo.draw.color = -1
+            # estilo do nível quando ele já é tracejado; senão, tracejado (1) no elemento
+            dwg_geo.draw.style = -1 if estilo_nivel not in (-1, 0) else 1
+            for a, b in zip(plantas, plantas[1:]):
+                for ln in ligacoes_pilares(a, a["dy"], b, b["dy"]):
+                    if ln["ligada"]:
+                        dwg_geo.draw.Line(ln["x"], ln["y1"], ln["x"], ln["y2"])
+                    ligacoes.append(ln)
 
         notes_elems = [n for n in notes_elems if n.get("chave") not in ja_no_for]
         if notes_elems:
             for n in notes_elems:
                 dwg_geo.draw.level = n["level"]
-                dwg_geo.draw.color = n["color"]
+                dwg_geo.draw.color = _cor(n["level"], n["color"])
                 dwg_geo.draw.style = n["style"]
                 if n["name"] == "Linha":
                     x1, y1, x2, y2 = n["coords"]
@@ -754,15 +1113,10 @@ class CAGeometryBuilder:
             if not os.path.isfile(contrapiso_referencia):
                 raise FileNotFoundError(f"Prancha de referência do contrapiso não encontrada: {contrapiso_referencia}")
             marcas_ref = ler_marcas_contrapiso(self.TQSDwg, contrapiso_referencia, caminho_for)
-        contrapiso = inserir_contrapiso(
-            dwg_geo, lambda x, y: y + dy < Y_ESTRUTURA + oy,
-            marcas_ref, contrapiso_espessura,
-        )
+        contrapiso = inserir_contrapiso(dwg_geo, na_estrutura, marcas_ref, contrapiso_espessura)
 
         # 5b. Anticolisão dos rótulos de pilar (pilares gêmeos de junta etc.)
-        rotulos_movidos = resolver_rotulos_pilares(
-            dwg_geo, lambda x, y: y + dy < Y_ESTRUTURA + oy
-        )
+        rotulos_movidos = resolver_rotulos_pilares(dwg_geo, na_estrutura)
 
         # Garante propriedades do desenho: Formas -> Planta de formas
         dwg_geo.settings.systemId = 2  # Formas (IEDFOR)
@@ -801,7 +1155,7 @@ class CAGeometryBuilder:
                         _estende(ext_estrutura, it_chk.x1, it_chk.y1)
                         _estende(ext_estrutura, it_chk.x2, it_chk.y2)
 
-                if it_chk.y1 + dy < Y_ESTRUTURA + oy and lvl != 100:
+                if na_estrutura(it_chk.x1, it_chk.y1) and lvl != 100:
                     if it_chk.elementName == "Linha":
                         p1 = (round(it_chk.x1, 1), round(it_chk.y1, 1))
                         p2 = (round(it_chk.x2, 1), round(it_chk.y2, 1))
@@ -833,6 +1187,10 @@ class CAGeometryBuilder:
             "backup_criado": bkp_path if backup_criado else None,
             "escala": escala,
             "deslocamento_prancha": {"dx": -dx, "dy": -dy, "pontos_casados": pontos_casados},
+            "titulo": titulo or next((t[8] for t in title_elems if t[1] == 222), None),
+            "cabecalho_for_removido": len(to_erase),
+            "plantas_adicionais": copia_plantas,
+            "ligacoes_pilares": ligacoes,
             "rotulos_pilares_movidos": rotulos_movidos,
             "contrapiso": contrapiso,
             "auditoria": {
