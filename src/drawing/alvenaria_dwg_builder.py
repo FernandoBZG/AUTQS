@@ -107,6 +107,85 @@ class AlvenariaDwgBuilder:
         except Exception:
             return -1
 
+    # Molduras de posição fixa herdadas das pranchas de referência (x0, y0, largura_cm, altura_cm)
+    MOLDURAS_FIXAS = (
+        (9736.5, -3997.4, 180.0, 50.0),   # 180-50
+        (-1359.7, -1606.6, 118.9, 45.0),  # A0-45 (edifício 054)
+    )
+
+    def _planta_em_referencial_fixo(self, bounds_planta: List[float], escala: int = 50) -> bool:
+        """
+        True quando a planta cabe numa das molduras de posição fixa herdadas (referencial
+        legado das pranchas 054/Tipo). Fora disso a prancha é montada em modo relativo:
+        coluna técnica, corte e moldura posicionados a partir da própria planta.
+        """
+        bx0, bx1, by0, by1 = bounds_planta
+        for x0, y0, wp, hp in self.MOLDURAS_FIXAS:
+            if x0 <= bx0 and bx1 <= x0 + wp * escala and y0 <= by0 and by1 <= y0 + hp * escala:
+                return True
+        return False
+
+    @staticmethod
+    def _bounds_planta_referencia(caminho_dwg: str) -> Optional[List[float]]:
+        """Envelope (min_x, max_x, min_y, max_y) dos blocos de alvenaria (níveis 203/241) de uma prancha."""
+        dwg = TQSDwg.Dwg(pedmv=0)
+        if dwg.file.Open(caminho_dwg) != 0:
+            return None
+        b = [1e9, -1e9, 1e9, -1e9]
+        it = dwg.iterator
+        it.Begin()
+        while True:
+            if it.GetElementReadPosition() and it.level in (203, 241) and it.elementName == "Linha":
+                for x, y in ((it.x1, it.y1), (it.x2, it.y2)):
+                    b = [min(b[0], x), max(b[1], x), min(b[2], y), max(b[3], y)]
+            if not it.Next():
+                break
+        dwg.file.Close()
+        return b if b[0] < 1e8 else None
+
+    @staticmethod
+    def _bbox_nivel(caminho_dwg: str, nivel: int) -> Optional[List[float]]:
+        """Envelope dos elementos de um nivel (ex.: 230 = moldura) de um DWG."""
+        dwg = TQSDwg.Dwg(pedmv=0)
+        if dwg.file.Open(caminho_dwg) != 0:
+            return None
+        b = [1e9, -1e9, 1e9, -1e9]
+        it = dwg.iterator
+        it.Begin()
+        while True:
+            if it.GetElementReadPosition() and it.level == nivel and it.elementName in ("Linha", "Polyline"):
+                for x, y in ((it.x1, it.y1), (it.x2, it.y2)):
+                    b = [min(b[0], x), max(b[1], x), min(b[2], y), max(b[3], y)]
+            if not it.Next():
+                break
+        dwg.file.Close()
+        return b if b[0] < 1e8 else None
+
+    @staticmethod
+    def _transladar_item(item: Dict[str, Any], dx: float, dy: float) -> None:
+        """Desloca in-place um elemento pré-carregado (linhas, textos, círculos, blocos, polylines)."""
+        for k in ("x1", "x2", "xc"):
+            if k in item:
+                item[k] += dx
+        for k in ("y1", "y2", "yc"):
+            if k in item:
+                item[k] += dy
+        if item.get("pontos"):
+            item["pontos"] = [(p[0] + dx, p[1] + dy) for p in item["pontos"]]
+
+    @staticmethod
+    def _bbox_itens(itens: List[Dict[str, Any]]) -> Optional[List[float]]:
+        b = [1e9, -1e9, 1e9, -1e9]
+        for item in itens:
+            pts = [(item.get("x1"), item.get("y1"))] + list(item.get("pontos") or [])
+            if item.get("tipo") in ("Linha", "Indefinido"):
+                pts.append((item.get("x2"), item.get("y2")))
+            for x, y in pts:
+                if x is None or y is None:
+                    continue
+                b = [min(b[0], x), max(b[1], x), min(b[2], y), max(b[3], y)]
+        return b if b[0] < 1e8 else None
+
     def _criar_backup_seguro(self, caminho_arquivo: str) -> Optional[str]:
         """
         Cria backup de segurança imediato com timestamp antes de qualquer modificação.
@@ -207,10 +286,14 @@ class AlvenariaDwgBuilder:
         # 2. Mapeamento prévio dos vãos ($BLVAO): Portas (251) vs Janelas (252) no pavimento
         vaos_portas, vaos_janelas = self._mapear_vaos(p_desfiad)
         bounds_planta = self._calcular_bounds_desfiad(p_desfiad)
+        # Planta fora das molduras de posição fixa herdadas -> prancha montada relativa à planta
+        modo_relativo = not self._planta_em_referencial_fixo(bounds_planta, escala)
+        self._bbox_corte_inserido = None
 
         # 3. Pré-carregar elementos técnicos da prancha de referência
         elementos_referencia = self._precarregar_elementos_referencia(
-            pasta_pav, pasta_gerais, bounds_planta, caminho_saida_dwg=caminho_saida_dwg, p_corte=p_corte
+            pasta_pav, pasta_gerais, bounds_planta, caminho_saida_dwg=caminho_saida_dwg, p_corte=p_corte,
+            modo_relativo=modo_relativo,
         )
 
         # 4. Inicializa o arquivo de saída como cópia de DesFiad1
@@ -361,6 +444,90 @@ class AlvenariaDwgBuilder:
         dwg.draw.color = -1
         dwg.draw.Text(x_titulo + 4.4, y_titulo - 24.6, 12.0, 0.0, f"ESCALA: 1:{escala}")
 
+        if modo_relativo:
+            moldura_escolhida, bloco_corte_inserido = self._montar_prancha_relativa(
+                dwg, elementos_referencia.get("laterais", []), p_corte, bounds_planta, y_titulo, escala
+            )
+        else:
+            moldura_escolhida, bloco_corte_inserido = self._montar_prancha_legado(
+                dwg, elementos_referencia, p_corte, bounds_planta, y_titulo, escala
+            )
+
+        # Salva e Fecha
+        dwg.file.Save()
+        dwg.file.Close()
+
+        return {
+            "status": "sucesso",
+            "caminho_dwg": caminho_saida_dwg,
+            "backup_criado": arquivo_backup,
+            "edificio": os.path.basename(caminho_edificio),
+            "pavimento": pavimento,
+            "escala": escala,
+            "moldura": moldura_escolhida,
+            "modo_prancha": "relativo" if modo_relativo else "legado",
+            "corte_como_bloco": bloco_corte_inserido,
+            "elementos_purgados": len(posicoes_para_apagar),
+            "total_lajes": total_lajes,
+            "total_vaos": vaos_inseridos,
+            "total_shafts": total_shafts,
+            "total_lajes_externas": len(lajes_ext),
+            "auditoria": self._auditar_dwg(caminho_saida_dwg),
+        }
+
+    def _montar_prancha_relativa(
+        self,
+        dwg: TQSDwg.Dwg,
+        laterais: List[Dict[str, Any]],
+        p_corte: Optional[str],
+        bounds_planta: List[float],
+        y_titulo: float,
+        escala: int,
+    ) -> Tuple[str, bool]:
+        """
+        Prancha em modo relativo (planta fora do referencial das molduras fixas):
+        planta + título em cima; abaixo da planta, à esquerda, o corte esquemático e a coluna
+        técnica (resumo/legenda); canto inferior direito livre para o selo. Moldura
+        centralizada no menor formato do catálogo.
+        """
+        bx0, bx1, by0, by1 = bounds_planta
+        y_faixa = by0 - 250.0
+        x_cursor = bx0
+        y_min = by0
+        bloco_corte = False
+        if p_corte and os.path.exists(p_corte):
+            bloco_corte = self._inserir_corte_esquematico_como_bloco(
+                dwg, p_corte, bounds_planta=bounds_planta, ancora_topo_esq=(x_cursor, y_faixa)
+            )
+            if bloco_corte and self._bbox_corte_inserido:
+                x_cursor = self._bbox_corte_inserido[1] + 200.0
+                y_min = min(y_min, self._bbox_corte_inserido[2])
+
+        x_max = bx1
+        if laterais:
+            # Coluna já normalizada (canto superior esquerdo na origem) pelo pré-carregamento
+            for item in laterais:
+                self._transladar_item(item, x_cursor, y_faixa)
+            self._inserir_coluna_lateral(dwg, laterais, bounds_planta=None, y_topo_selo=None)
+            bb = self._bbox_itens(laterais)
+            if bb:
+                y_min = min(y_min, bb[2])
+                x_max = max(x_max, bb[1] + 300.0)  # folga para a largura dos textos
+
+        bounds_totais = (bx0 - 100.0, x_max + 100.0, y_min - 100.0, max(y_titulo + 40.0, by1 + 180.0))
+        moldura = self._auto_selecionar_e_desenhar_moldura(dwg, bounds_totais, escala=escala, posicao_fixa=False)
+        return moldura, bloco_corte
+
+    def _montar_prancha_legado(
+        self,
+        dwg: TQSDwg.Dwg,
+        elementos_referencia: Dict[str, List[Dict[str, Any]]],
+        p_corte: Optional[str],
+        bounds_planta: List[float],
+        y_titulo: float,
+        escala: int,
+    ) -> Tuple[str, bool]:
+        """Prancha no referencial legado das molduras fixas (edifício 054 / Tipo)."""
         # 10. Inserção de Resumo de Materiais, Legendas e Notas Técnicas na Coluna Lateral
         # Topo da área do selo (carimbo + revisões) na origem fixa das molduras A0 (y0 = -1606.6)
         y_topo_selo = None
@@ -394,29 +561,7 @@ class AlvenariaDwgBuilder:
         max_x_conteudo = max_x_lat
         bounds_totais = (bounds_planta[0] - 100.0, max_x_conteudo, min(bounds_planta[2] - 100.0, -1550.0), max_y_conteudo)
         moldura_escolhida = self._auto_selecionar_e_desenhar_moldura(dwg, bounds_totais, escala=escala)
-
-        # Salva e Fecha
-        dwg.file.Save()
-        dwg.file.Close()
-
-        elementos_finais = self._auditar_dwg(caminho_saida_dwg)
-
-        return {
-            "status": "sucesso",
-            "caminho_dwg": caminho_saida_dwg,
-            "backup_criado": arquivo_backup,
-            "edificio": os.path.basename(caminho_edificio),
-            "pavimento": pavimento,
-            "escala": escala,
-            "moldura": moldura_escolhida,
-            "corte_como_bloco": bloco_corte_inserido,
-            "elementos_purgados": len(posicoes_para_apagar),
-            "total_lajes": total_lajes,
-            "total_vaos": vaos_inseridos,
-            "total_shafts": total_shafts,
-            "total_lajes_externas": len(lajes_ext),
-            "auditoria": elementos_finais,
-        }
+        return moldura_escolhida, bloco_corte_inserido
 
     def _finalizar_a_partir_de_base_tipo(
         self,
@@ -730,6 +875,7 @@ class AlvenariaDwgBuilder:
         dwg: TQSDwg.Dwg,
         caminho_corte: str,
         bounds_planta: Optional[List[float]] = None,
+        ancora_topo_esq: Optional[Tuple[float, float]] = None,
     ) -> bool:
         """
         REGRA 2: Carrega o arquivo compilado de Corte Esquematico (ex: ESPACIAL/FOR_Corte Esquematico com Prismas.DWG)
@@ -762,14 +908,19 @@ class AlvenariaDwgBuilder:
             if c_bx[0] > 1e8:
                 return False
 
-            if bounds_planta:
-                target_x = bounds_planta[1] + 150.0
+            if ancora_topo_esq is not None:
+                # Modo relativo: canto superior esquerdo do corte na ancora informada
+                x_ins = ancora_topo_esq[0] - c_bx[0]
+                y_ins = ancora_topo_esq[1] - c_bx[3]
             else:
-                target_x = 2330.0
-            target_y = -1500.0
-
-            x_ins = target_x - c_bx[0]
-            y_ins = target_y - c_bx[2]
+                if bounds_planta:
+                    target_x = bounds_planta[1] + 150.0
+                else:
+                    target_x = 2330.0
+                target_y = -1500.0
+                x_ins = target_x - c_bx[0]
+                y_ins = target_y - c_bx[2]
+            self._bbox_corte_inserido = [x_ins + c_bx[0], x_ins + c_bx[1], y_ins + c_bx[2], y_ins + c_bx[3]]
 
             res_load = dwg.draw.BlockLoadFromDwg(caminho_corte)
             if res_load != 0:
@@ -794,6 +945,7 @@ class AlvenariaDwgBuilder:
         dwg: TQSDwg.Dwg,
         bounds_conteudo: Tuple[float, float, float, float],
         escala: int = 50,
+        posicao_fixa: bool = True,
     ) -> str:
         """
         REGRA 3: Metodologia idêntica à Planta de Cargas:
@@ -805,6 +957,18 @@ class AlvenariaDwgBuilder:
         - Bloco único no Nível 230 / 100.
         """
         min_x = bounds_conteudo[0]
+        if not posicao_fixa:
+            # Modo relativo: menor formato do catalogo, centralizado no conteudo real
+            sel = selecionar_formato(bounds_conteudo, escala, folga_cm=2.0, catalogo=CATALOGO_MOLDURAS_TQS)
+            if sel is None:
+                sel = CATALOGO_MOLDURAS_TQS[-1]
+            formato_selecionado, wp, hp = sel
+            x0, y0 = posicao_centralizada(bounds_conteudo, wp, hp, escala)
+            self._origem_moldura = (x0, y0, wp, hp)
+            dwg.draw.level = 230
+            dwg.draw.color = -1
+            desenhar_moldura(dwg, formato_selecionado, wp, hp, escala, x0, y0, selo_desde_borda=False)
+            return formato_selecionado
         catalogo = [("180-50", 180.0, 50.0), ("A0-45", 118.9, 45.0), ("A0-40", 118.9, 40.0)] + CATALOGO_MOLDURAS_TQS
         sel = selecionar_formato(bounds_conteudo, escala, folga_cm=2.0, catalogo=catalogo)
         if sel is None:
@@ -1251,6 +1415,7 @@ class AlvenariaDwgBuilder:
         bounds_planta: Optional[List[float]] = None,
         caminho_saida_dwg: Optional[str] = None,
         p_corte: Optional[str] = None,
+        modo_relativo: bool = False,
     ) -> Dict[str, List[Dict[str, Any]]]:
         """
         Pre-carrega elementos da prancha de referencia homologada:
@@ -1441,6 +1606,17 @@ class AlvenariaDwgBuilder:
             if caminho_saida_dwg and os.path.abspath(p_lat) == os.path.abspath(caminho_saida_dwg):
                 continue
             if os.path.exists(p_lat):
+                # Modo relativo: a prancha de referencia pode estar em outro referencial (planta
+                # deslocada). A coluna tecnica e filtrada pela planta DA PROPRIA referencia e
+                # limitada a sua moldura (nivel 230); depois e normalizada para a origem.
+                lim_x_lat = bx_max + 50.0
+                caixa_ref = None
+                if modo_relativo:
+                    b_ref = self._bounds_planta_referencia(p_lat)
+                    if not b_ref:
+                        continue
+                    lim_x_lat = b_ref[1] + 50.0
+                    caixa_ref = self._bbox_nivel(p_lat, 230)
                 dwg_lat = TQSDwg.Dwg(pedmv=0)
                 if dwg_lat.file.Open(p_lat) == 0:
                     it_l = dwg_lat.iterator
@@ -1454,13 +1630,15 @@ class AlvenariaDwgBuilder:
                             txt = getattr(it_l, "text", "").strip()
                             x_val = getattr(it_l, "x1", 0.0)
                             y_val = getattr(it_l, "y1", 0.0)
-                            if x_val > bx_max + 50.0 and lvl not in [230, 239, 10, 13, 237, 231]:
+                            if x_val > lim_x_lat and lvl not in [230, 239, 10, 13, 237, 231]:
                                 descartar = False
+                                if caixa_ref and not (caixa_ref[0] <= x_val <= caixa_ref[1] and caixa_ref[2] <= y_val <= caixa_ref[3]):
+                                    descartar = True
                                 if any(k in txt.upper() for k in ["%VALOR", "%PAVIMENTO", "%COTA", "VALOR DA COTA"]):
                                     descartar = True
                                 elif re.search(r"\[\d+\]", txt) and os.path.basename(pasta_edificio) not in txt:
                                     descartar = True
-                                elif p_corte and x_val < 3800.0 and y_val < 600.0:
+                                elif p_corte and not modo_relativo and x_val < 3800.0 and y_val < 600.0:
                                     descartar = True
                                 if not descartar:
                                     item = {
@@ -1492,6 +1670,10 @@ class AlvenariaDwgBuilder:
                             break
                     dwg_lat.file.Close()
                     if len(itens_deste_arquivo) >= 10:
+                        if modo_relativo:
+                            bb = self._bbox_itens(itens_deste_arquivo)
+                            for item in itens_deste_arquivo:
+                                self._transladar_item(item, -bb[0], -bb[3])
                         elementos_laterais = itens_deste_arquivo
                         break  # Carrega de um unico arquivo consistente!
 
