@@ -93,6 +93,28 @@ class TestMoldura(unittest.TestCase):
         self.assertEqual(sel[0], "95-50")
         self.assertIsNone(moldura.selecionar_formato((0, 20000, 0, 9000), 50, folga_cm=4.0))
 
+    def test_empacotar_layout_distancia_minima_e_selo_livre(self):
+        esc = 50
+        gap = moldura.DIST_MIN_ESCALA * esc
+        planta = (0.0, 3000.0, 0.0, 1800.0)
+        blocos = [("corte", 1500.0, 1200.0), ("coluna", 1100.0, 1700.0)]
+        pack = moldura.empacotar_layout(planta, blocos, esc)
+        self.assertIsNotNone(pack)
+        todos = [planta] + list(pack["rects"].values())
+        for i in range(len(todos)):
+            for j in range(i + 1, len(todos)):
+                self.assertFalse(moldura._rects_se_cruzam(todos[i], todos[j], gap - 1e-6))
+        # selo livre
+        w, h = pack["wp"] * esc, pack["hp"] * esc
+        selo = (pack["x0"] + w - (moldura.MARGEM_CM + moldura.SELO_LARGURA_CM) * esc,
+                pack["x0"] + w - moldura.MARGEM_CM * esc, pack["y0"],
+                pack["y0"] + (moldura.MARGEM_CM + moldura.SELO_ALTURA_CM) * esc)
+        for r in todos:
+            self.assertFalse(moldura._rects_se_cruzam(r, selo, gap - 1e-6))
+        # nunca pior que a fileira simples abaixo da planta
+        simples = moldura.selecionar_formato((0, 3000, -1500 - 100, 1800), esc, folga_cm=2.0)
+        self.assertLessEqual(pack["wp"] * pack["hp"], simples[1] * simples[2] + 1e-6)
+
     def test_linha_do_selo_desde_a_borda_ou_da_margem(self):
         for desde_borda, y_esperado in [(True, 0.0), (False, moldura.MARGEM_CM * 50)]:
             dwg = _DwgFalso()

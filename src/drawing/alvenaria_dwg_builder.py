@@ -7,7 +7,10 @@ from typing import Dict, Any, List, Optional, Tuple
 from TQS import TQSDwg
 from src.tqs_adapter.tqs_env import configurar_ambiente_tqs_64
 from src.drawing.tqs_dwg_builder import CATALOGO_MOLDURAS_TQS, SELO_LARGURA_CM, SELO_ALTURA_CM
-from src.drawing.moldura import desenhar_moldura, posicao_centralizada, selecionar_formato
+from src.drawing.moldura import (
+    DIST_MIN_ESCALA, MARGEM_CM, MARGEM_ESQ_CM, desenhar_moldura, empacotar_layout,
+    posicao_centralizada, selecionar_formato,
+)
 
 configurar_ambiente_tqs_64()
 
@@ -446,8 +449,9 @@ class AlvenariaDwgBuilder:
             dwg, vaos_portas, vaos_janelas, p_tipo, bounds_planta
         )
 
-        # 8. Juntas de Movimentação e Dilatação (Nível 221)
-        self._adicionar_juntas_dilatacao(dwg, bounds_planta)
+        # 8. Nível 221 (juntas de movimentação/dilatação e seus textos): vem da última revisão, onde o
+        #    projetista já posicionou tudo. Os textos "JUNTA DE ..." automáticos não são mais gerados.
+        # (a cópia é feita depois do corte esquemático, logo antes de salvar)
 
         # 9. Título e Escala da Planta (posicionados diretamente acima da planta do edifício)
         dwg.draw.level = 222
@@ -474,6 +478,9 @@ class AlvenariaDwgBuilder:
             moldura_escolhida, bloco_corte_inserido = self._montar_prancha_legado(
                 dwg, elementos_referencia, p_corte, bounds_planta, y_titulo, escala
             )
+
+        # Nível 221 da última revisão (depois do corte, para não duplicar o que ele já trouxe)
+        self._copiar_nivel_da_ultima_revisao(dwg, pasta_pav, caminho_saida_dwg, 221)
 
         # Salva e Fecha
         dwg.file.Save()
@@ -513,32 +520,84 @@ class AlvenariaDwgBuilder:
         centralizada no menor formato do catálogo.
         """
         bx0, bx1, by0, by1 = bounds_planta
-        y_faixa = by0 - 250.0
-        x_cursor = bx0
-        y_min = by0
+        y_topo = max(y_titulo + 40.0, by1 + 180.0)
+        planta = (bx0, bx1, by0, y_topo)
+
+        # Mede os blocos antes de posicioná-los, para o empacotador escolher disposição + folha
+        blocos = []
+        bb_corte = self._medir_corte(p_corte) if p_corte and os.path.exists(p_corte) else None
+        if bb_corte:
+            blocos.append(("corte", bb_corte[1] - bb_corte[0], bb_corte[3] - bb_corte[2]))
+        bb_lat = self._bbox_itens(laterais) if laterais else None
+        if bb_lat:
+            # +300: folga para a largura dos textos, que não entra no envelope das âncoras
+            blocos.append(("coluna", bb_lat[1] - bb_lat[0] + 300.0, bb_lat[3] - bb_lat[2]))
+
+        pack = empacotar_layout(planta, blocos, escala)
+        if pack is None:
+            # Nada cabe no catálogo: mantém a disposição simples (faixa abaixo da planta) e o maior formato
+            pack = self._layout_faixa_simples(planta, blocos, escala)
+
         bloco_corte = False
-        if p_corte and os.path.exists(p_corte):
+        if bb_corte:
+            r = pack["rects"]["corte"]
             bloco_corte = self._inserir_corte_esquematico(
-                dwg, p_corte, bounds_planta=bounds_planta, ancora_topo_esq=(x_cursor, y_faixa)
+                dwg, p_corte, bounds_planta=bounds_planta, ancora_topo_esq=(r[0], r[3])
             )
-            if bloco_corte and self._bbox_corte_inserido:
-                x_cursor = self._bbox_corte_inserido[1] + 200.0
-                y_min = min(y_min, self._bbox_corte_inserido[2])
-
-        x_max = bx1
-        if laterais:
-            # Coluna já normalizada (canto superior esquerdo na origem) pelo pré-carregamento
+        if bb_lat:
+            r = pack["rects"]["coluna"]
             for item in laterais:
-                self._transladar_item(item, x_cursor, y_faixa)
+                self._transladar_item(item, r[0] - bb_lat[0], r[3] - bb_lat[3])
             self._inserir_coluna_lateral(dwg, laterais, bounds_planta=None, y_topo_selo=None)
-            bb = self._bbox_itens(laterais)
-            if bb:
-                y_min = min(y_min, bb[2])
-                x_max = max(x_max, bb[1] + 300.0)  # folga para a largura dos textos
 
-        bounds_totais = (bx0 - 100.0, x_max + 100.0, y_min - 100.0, max(y_titulo + 40.0, by1 + 180.0))
-        moldura = self._auto_selecionar_e_desenhar_moldura(dwg, bounds_totais, escala=escala, posicao_fixa=False)
+        moldura = self._desenhar_moldura_empacotada(dwg, pack, escala)
         return moldura, bloco_corte
+
+    @staticmethod
+    def _layout_faixa_simples(planta, blocos, escala: int) -> Dict[str, Any]:
+        """Fallback: blocos em fileira abaixo da planta, no maior formato do catálogo."""
+        gap = DIST_MIN_ESCALA * escala
+        rects, x = {}, planta[0]
+        for nome, w, h in blocos:
+            rects[nome] = (x, x + w, planta[2] - gap - h, planta[2] - gap)
+            x += w + gap
+        todos = [planta] + list(rects.values())
+        nome, wp, hp = CATALOGO_MOLDURAS_TQS[-1]
+        return {
+            "formato": nome, "wp": wp, "hp": hp, "rects": rects,
+            "x0": min(r[0] for r in todos) - (MARGEM_ESQ_CM + 1.0) * escala,
+            "y0": min(r[2] for r in todos) - (MARGEM_CM + 1.0) * escala,
+        }
+
+    def _desenhar_moldura_empacotada(self, dwg: TQSDwg.Dwg, pack: Dict[str, Any], escala: int) -> str:
+        self._origem_moldura = (pack["x0"], pack["y0"], pack["wp"], pack["hp"])
+        dwg.draw.level = 230
+        dwg.draw.color = -1
+        desenhar_moldura(dwg, pack["formato"], pack["wp"], pack["hp"], escala,
+                         pack["x0"], pack["y0"], selo_desde_borda=False)
+        return pack["formato"]
+
+    def _medir_corte(self, caminho_corte: str) -> Optional[List[float]]:
+        """Envelope (min_x, max_x, min_y, max_y) do arquivo de corte esquemático, ou None."""
+        try:
+            dwg_c = TQSDwg.Dwg(pedmv=0)
+            if dwg_c.file.Open(caminho_corte) != 0:
+                return None
+            it_c = dwg_c.iterator
+            it_c.Begin()
+            c_bx = [1e9, -1e9, 1e9, -1e9]
+            while True:
+                if it_c.GetElementReadPosition():
+                    for pt in [(it_c.x1, it_c.y1), (it_c.x2, it_c.y2)]:
+                        if abs(pt[0]) > 0.01 or abs(pt[1]) > 0.01:
+                            c_bx = [min(c_bx[0], pt[0]), max(c_bx[1], pt[0]),
+                                    min(c_bx[2], pt[1]), max(c_bx[3], pt[1])]
+                if not it_c.Next():
+                    break
+            dwg_c.file.Close()
+            return c_bx if c_bx[0] < 1e8 else None
+        except Exception:
+            return None
 
     def _montar_prancha_legado(
         self,
@@ -869,6 +928,86 @@ class AlvenariaDwgBuilder:
 
         return total
 
+    def _copiar_nivel_da_ultima_revisao(self, dwg: TQSDwg.Dwg, pasta_pav: str,
+                                        caminho_saida_dwg: Optional[str], nivel: int) -> int:
+        """
+        Copia para a prancha os elementos do ``nivel`` da última revisão oficial do pavimento
+        (``PRE_FOR_1aFIADA_*-Rnn.DWG`` de maior nº), se existir. Só entra o que ainda não está no
+        mesmo nível da prancha (mesma geometria, tolerância 0,5), para não duplicar o que o
+        gerador já desenhou. Preserva cor crua e estilo. Retorna o nº de elementos copiados.
+        """
+        candidatos = []
+        for f in os.listdir(pasta_pav):
+            m = re.search(r"-R(\d+)\.DWG$", f.upper())
+            if m and f.upper().startswith("PRE_FOR_1AFIADA") and "BKP" not in f.upper():
+                p = os.path.join(pasta_pav, f)
+                if not (caminho_saida_dwg and os.path.abspath(p) == os.path.abspath(caminho_saida_dwg)):
+                    candidatos.append((int(m.group(1)), p))
+        if not candidatos:
+            return 0
+        p_ref = max(candidatos)[1]
+
+        def _ass(tipo, g):
+            if tipo == "Texto":
+                return (tipo, round(g[0] * 2), round(g[1] * 2), g[4])
+            pts = g if tipo == "Polyline" else [(g[0], g[1]), (g[2], g[3])]
+            return (tipo,) + tuple(sorted((round(x * 2), round(y * 2)) for x, y in pts))
+
+        def _ler(dwg_x, com_cor):
+            itens = []
+            it = dwg_x.iterator
+            it.blockReadDelimiterMode = 1
+            it.Begin()
+            while True:
+                pos = it.GetElementReadPosition()
+                if pos and it.level == nivel:
+                    el = it.elementName
+                    g = None
+                    if el == "Linha":
+                        g = (it.x1, it.y1, it.x2, it.y2)
+                    elif el == "Polyline":
+                        g = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                    elif el == "Texto":
+                        # textAlignment não é lido: gera "ialintxt indefinido" no TQS aberto
+                        g = (it.x1, it.y1, it.textHeight, it.textAngle, it.text)
+                    if g is not None:
+                        itens.append({"tipo": el, "g": g, "estilo": it.style,
+                                      "cor": self._cor_crua(dwg_x, pos) if com_cor else -1})
+                if not it.Next():
+                    break
+            return itens
+
+        existentes = {_ass(i["tipo"], i["g"]) for i in _ler(dwg, False)}
+        dwg_r = TQSDwg.Dwg(pedmv=0)
+        if dwg_r.file.Open(p_ref) != 0:
+            return 0
+        ref = _ler(dwg_r, True)
+        dwg_r.file.Close()
+
+        copiados = 0
+        for item in ref:
+            if _ass(item["tipo"], item["g"]) in existentes:
+                continue
+            g = item["g"]
+            dwg.draw.level = nivel
+            dwg.draw.color = item["cor"]
+            dwg.draw.style = item["estilo"]
+            if item["tipo"] == "Linha":
+                dwg.draw.Line(*g)
+            elif item["tipo"] == "Polyline":
+                if len(g) < 2:
+                    continue
+                dwg.draw.PolyStart()
+                for x, y in g:
+                    dwg.draw.PolyEnterPoint(x, y)
+                dwg.draw.Polyline()
+            else:
+                dwg.draw.Text(g[0], g[1], g[2], g[3], g[4])
+            copiados += 1
+        dwg.draw.style = 0
+        dwg.draw.color = -1
+        return copiados
+
     def _adicionar_juntas_dilatacao(self, dwg: TQSDwg.Dwg, bounds: List[float]):
         """Adiciona as marcacoes de juntas de dilatacao e movimentacao no Nivel 221 de forma dinamica."""
         dwg.draw.level = 221
@@ -954,18 +1093,46 @@ class AlvenariaDwgBuilder:
         BlockInsert), transladado de (dx, dy). O iterador percorre o conteúdo de blocos e
         objetos já em coordenadas globais, então só os marcadores de bloco/objeto são pulados.
         Preserva nível, cor crua (-1 = cor do nível) e estilo. Retorna o nº de elementos copiados.
+
+        Exceções:
+        - Blocos de imagem ``$BMP*`` (fotos dos blocos cerâmicos) não podem ser explodidos: explodidos
+          viram só a moldura e o caminho do JPG. Eles entram como bloco, na mesma posição/escala.
+        - Níveis >= 256 são níveis com nome (ex.: ``TEXTOS``, ``BLOCO30``); o número não existe na
+          prancha e o TQS manteria o nível anterior, então o nível é criado pelo nome, com a cor do original.
         """
         dwg_c = TQSDwg.Dwg(pedmv=0)
         if dwg_c.file.Open(caminho_corte) != 0:
             return 0
         itens = []
+        imagens = []
+        niveis_nome: Dict[int, Tuple[str, int]] = {}
         it = dwg_c.iterator
+        it.blockReadDelimiterMode = 1
         it.Begin()
+        pilha_blocos: List[str] = []
         while True:
             pos = it.GetElementReadPosition()
             if pos:
                 el = it.elementName
-                if el in ("Linha", "Polyline", "Texto", "Circulo", "Arco"):
+                if el == "Bloco":
+                    nome_bl = it.blockName
+                    if nome_bl.upper().startswith("$BMP") and not any(b.upper().startswith("$BMP") for b in pilha_blocos):
+                        imagens.append({
+                            "nome": nome_bl, "nivel": it.level, "cor": self._cor_crua(dwg_c, pos),
+                            "x": it.x1, "y": it.y1, "ex": it.xScale, "ey": it.yScale, "ang": it.insertAngle,
+                        })
+                    pilha_blocos.append(nome_bl)
+                elif el == "Fim de bloco":
+                    if pilha_blocos:
+                        pilha_blocos.pop()
+                elif any(b.upper().startswith("$BMP") for b in pilha_blocos):
+                    pass  # conteúdo da imagem: vem junto com o bloco
+                elif (el == "Texto" and pilha_blocos
+                      and it.text.strip().upper().startswith(("%VALOR", "%PAVIMENTO"))):
+                    pass  # atributo-modelo do $COTAZ: explodido ficaria como "%Valor da cota" no PDF
+                elif el in ("Linha", "Polyline", "Texto", "Circulo", "Arco"):
+                    if it.level >= 256 and it.level not in niveis_nome:
+                        niveis_nome[it.level] = (dwg_c.levelstable.Name(it.level), dwg_c.levelstable.GetColor(it.level))
                     item = {"tipo": el, "nivel": it.level, "cor": self._cor_crua(dwg_c, pos), "estilo": it.style}
                     if el == "Linha":
                         item["g"] = (it.x1, it.y1, it.x2, it.y2)
@@ -983,9 +1150,22 @@ class AlvenariaDwgBuilder:
                 break
         dwg_c.file.Close()
 
+        def _nivel_destino(nivel: int):
+            if nivel in niveis_nome:
+                return niveis_nome[nivel][0]
+            return nivel
+
+        # Níveis com nome: cria na prancha com a cor do original
+        for nivel, (nome_nv, cor_nv) in niveis_nome.items():
+            dwg.draw.level = nome_nv
+            try:
+                dwg.levelstable.SetColor(nome_nv, cor_nv)
+            except Exception:
+                pass
+
         for item in itens:
             el, g = item["tipo"], item["g"]
-            dwg.draw.level = item["nivel"]
+            dwg.draw.level = _nivel_destino(item["nivel"])
             dwg.draw.color = item["cor"]
             dwg.draw.style = item["estilo"]
             if el == "Linha":
@@ -1004,7 +1184,33 @@ class AlvenariaDwgBuilder:
             else:
                 dwg.draw.Arc(g[0] + dx, g[1] + dy, g[2], g[3], g[4])
         dwg.draw.style = 0
-        return len(itens)
+
+        if imagens:
+            self._inserir_imagens_corte(dwg, caminho_corte, imagens, dx, dy, _nivel_destino)
+        return len(itens) + len(imagens)
+
+    @staticmethod
+    def _inserir_imagens_corte(dwg: TQSDwg.Dwg, caminho_corte: str, imagens: List[Dict[str, Any]],
+                               dx: float, dy: float, nivel_destino) -> None:
+        """
+        Insere os blocos de imagem ``$BMP*`` do corte. As definições vêm do próprio DWG do corte:
+        ``BlockLoadFromDwg`` traz o corte como bloco e, junto, as definições aninhadas ($BMP...).
+        Só os $BMP são inseridos; o bloco do corte inteiro não é usado e é removido no purge.
+        """
+        existentes = {dwg.blockstable.Name(i).upper() for i in range(dwg.blockstable.count)}
+        faltam = {im["nome"].upper() for im in imagens} - existentes
+        if faltam and dwg.draw.BlockLoadFromDwg(caminho_corte) != 0:
+            return
+        for im in imagens:
+            dwg.draw.level = nivel_destino(im["nivel"])
+            dwg.draw.color = im["cor"]
+            dwg.draw.BlockInsert(im["nome"], im["x"] + dx, im["y"] + dy, im["ex"], im["ey"], im["ang"])
+        if faltam:
+            try:
+                dwg.file.PurgeBlocks()
+            except Exception:
+                pass
+        dwg.draw.color = -1
 
     def _auto_selecionar_e_desenhar_moldura(
         self,
@@ -1174,8 +1380,30 @@ class AlvenariaDwgBuilder:
             elif dx <= 1.0 and dy >= 15.0:
                 vert.append(((x1 + x2) / 2.0, min(y1, y2), max(y1, y2)))
 
+        # Une segmentos colineares contíguos (um divisor vertical no meio do contorno do shaft
+        # parte as bordas em dois pedaços e geraria um X por metade, ou só numa delas).
+        def _unir_colineares(segs, tol_y=1.5, gap=1.5):
+            # 1) agrupa por altura (cluster de y), 2) dentro do grupo ordena por x e une contíguos
+            grupos = []
+            for seg in sorted(segs, key=lambda s: s[2]):
+                if grupos and abs(seg[2] - grupos[-1][0][2]) <= tol_y:
+                    grupos[-1].append(seg)
+                else:
+                    grupos.append([seg])
+            res = []
+            for g in grupos:
+                ini = len(res)
+                for a, b, c in sorted(g, key=lambda s: s[0]):
+                    if len(res) > ini and a <= res[-1][1] + gap:
+                        res[-1] = (res[-1][0], max(res[-1][1], b), res[-1][2])
+                    else:
+                        res.append((a, b, c))
+            return res
+
+        horiz = _unir_colineares(horiz)
+
         rects = []
-        tol = 3.5
+        tol = 5.0
         for i, h1 in enumerate(horiz):
             for j in range(i + 1, len(horiz)):
                 h2 = horiz[j]
@@ -1192,6 +1420,85 @@ class AlvenariaDwgBuilder:
                             "h": round(h, 1),
                         })
         return rects
+
+    def _shafts_por_237_e_paredes(
+        self, pasta_pav: str, linhas_237: set, fechados: List[Dict[str, float]],
+    ) -> List[Dict[str, float]]:
+        """
+        Abertura do shaft = polígono fechado pelas linhas do Nível 237 e pelas paredes (DesFiad1).
+          - Contorno 237 fechado (retângulo): o X vai nas faixas entre o contorno e as paredes
+            (um por trecho, divididas pelo muro transversal); o vazio do meio fica sem X.
+          - Contorno 237 aberto (nicho em parede, fechado por 1 linha 237 + paredes): o X vai sobre o
+            polígono compacto fechado por essa linha e pelas paredes.
+        Devolve retângulos com 'so_x': True (o contorno já existe no desenho; só se desenha o X).
+        """
+        try:
+            from shapely.geometry import LineString, Polygon, box as shp_box
+            from shapely.ops import polygonize, unary_union
+        except ImportError:
+            return []
+        p_desfiad = self._localizar_arquivo(pasta_pav, "DesFiad1.DWG")
+        if not p_desfiad or not os.path.exists(p_desfiad):
+            return []
+        dwg_df = TQSDwg.Dwg(pedmv=0)
+        if dwg_df.file.Open(p_desfiad) != 0:
+            return []
+        blk = []
+        it = dwg_df.iterator
+        it.Begin()
+        while True:
+            if (it.GetElementReadPosition() and it.elementName == "Polyline"
+                    and it.level in [207, 217, 218, 219, 241, 245, 248, 251, 252]):
+                pts = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                if len(pts) >= 3:
+                    p = Polygon(pts).buffer(0)
+                    if p.area > 10.0:
+                        blk.append(p)
+            if not it.Next():
+                break
+        dwg_df.file.Close()
+        if not blk:
+            return []
+
+        MIN_DIM_FACE = 12.0
+        paredes = unary_union([p.buffer(0.8, join_style=2) for p in blk]).buffer(-0.8, join_style=2).buffer(0.3)
+        segs = [LineString([(a, b), (c, d)]) for a, b, c, d in linhas_237
+                if (abs(c - a) <= 1.0 or abs(d - b) <= 1.0) and (abs(c - a) + abs(d - b)) >= 1.0]
+        if not segs:
+            return []
+        u237 = unary_union(segs)
+        faces = []
+        for f in polygonize(unary_union([u237, paredes.boundary])):
+            if f.representative_point().intersects(paredes):
+                continue
+            b = f.bounds
+            w, h = b[2] - b[0], b[3] - b[1]
+            if min(w, h) < MIN_DIM_FACE or f.area < 500.0:
+                continue
+            if f.boundary.intersection(u237.buffer(1.0)).length < 15.0:
+                continue
+            faces.append((f, b, w, h))
+
+        resultado = []
+        caixas_fechadas = [shp_box(s["x_min"], s["y_min"], s["x_max"], s["y_max"]) for s in fechados]
+        for cx, s in zip(caixas_fechadas, fechados):
+            # Um X por faixa entre o contorno 237 e as paredes (o divisor vertical parte a faixa em duas).
+            # O vazio grande do meio (corredor entre as paredes) não recebe X.
+            dentro = [b for f, b, w, h in faces
+                      if f.area <= 8000.0
+                      and f.intersection(cx).area >= 0.9 * f.area and f.area / (w * h) >= 0.9]
+            if dentro:
+                for b in dentro:
+                    resultado.append({"x_min": b[0], "x_max": b[2], "y_min": b[1], "y_max": b[3], "so_x": True})
+            else:
+                resultado.append(dict(s, so_x=False))
+        for f, b, w, h in faces:
+            if any(f.intersection(cx).area > 0.1 * f.area for cx in caixas_fechadas):
+                continue
+            if f.area / (w * h) < 0.9 or f.area > 12000.0:
+                continue
+            resultado.append({"x_min": b[0], "x_max": b[2], "y_min": b[1], "y_max": b[3], "so_x": True})
+        return resultado
 
     @staticmethod
     def _decompor_poligono_em_retangulos(poly, min_dim: float = 8.0, min_area: float = 200.0) -> List[Dict[str, float]]:
@@ -1391,6 +1698,11 @@ class AlvenariaDwgBuilder:
 
         return retangulos
 
+    @staticmethod
+    def _retangulos_se_sobrepoem(a: Dict[str, float], b: Dict[str, float]) -> bool:
+        return (a["x_min"] < b["x_max"] and b["x_min"] < a["x_max"]
+                and a["y_min"] < b["y_max"] and b["y_min"] < a["y_max"])
+
     def _desenhar_shafts_com_x(
         self,
         dwg: TQSDwg.Dwg,
@@ -1425,12 +1737,44 @@ class AlvenariaDwgBuilder:
             if not it.Next():
                 break
 
-        # Prioridade 1: Detecção geométrica exata a partir de LAJ*.DWG + DesFiad1.DWG do pavimento atual
-        shafts = self._detectar_aberturas_geometria_lajes(pasta_pav)
+        # Prioridade 1: contornos fechados já presentes no Nível 237 do próprio pavimento
+        # (um X por contorno completo do shaft).
+        shafts = self._detectar_shafts_de_linhas_237(linhas_existentes, bounds_planta)
+        # Refina pelo polígono fechado por 237 + paredes e acrescenta os nichos em contorno aberto
+        shafts = self._shafts_por_237_e_paredes(pasta_pav, set(linhas_existentes), shafts) or shafts
 
-        # Fallback caso LAJ*.DWG ou shapely não esteja disponível
+        # Fallback: vazios entre lajes e paredes (LAJ*.DWG + DesFiad1.DWG; exige shapely).
+        # Gera também frestas estreitas, por isso só entra quando não há contorno no 237.
         if not shafts:
-            shafts = self._detectar_shafts_de_linhas_237(linhas_existentes, bounds_planta)
+            shafts = self._detectar_aberturas_geometria_lajes(pasta_pav)
+
+        # Poços (elevador, escada...) e demais vãos sem laje: vazios entre as lajes do LAJ*.DWG e as
+        # paredes. Um rótulo/contorno 237 não é pré-requisito; só entram os vãos de porte (sem frestas
+        # entre laje e parede) que não coincidem com um shaft já detectado pelo 237.
+        if shafts:
+            vazios = self._detectar_aberturas_geometria_lajes(pasta_pav)
+            pequenos = []
+            for v in vazios:
+                if min(v["x_max"] - v["x_min"], v["y_max"] - v["y_min"]) < 60.0:
+                    pequenos.append(v)
+                elif not any(self._retangulos_se_sobrepoem(v, s_) for s_ in shafts):
+                    shafts.append(dict(v, so_x=False))
+            # Faixas estreitas (laje x parede) só viram shaft quando prolongam um shaft já aceito:
+            # separadas dele só pela espessura de uma parede (até 16 cm), com o mesmo trecho em comum (ex.: o poço que passa por
+            # baixo e por cima da fiada de paredes). As demais frestas são folgas de janela/parede.
+            for v in pequenos:
+                if any(self._retangulos_se_sobrepoem(v, s_) for s_ in shafts):
+                    continue
+                for s_ in list(shafts):
+                    comum_x = min(v["x_max"], s_["x_max"]) - max(v["x_min"], s_["x_min"])
+                    comum_y = min(v["y_max"], s_["y_max"]) - max(v["y_min"], s_["y_min"])
+                    encosta_y = comum_x >= 0.5 * (v["x_max"] - v["x_min"]) and (
+                        abs(v["y_min"] - s_["y_max"]) <= 16.0 or abs(v["y_max"] - s_["y_min"]) <= 16.0)
+                    encosta_x = comum_y >= 0.5 * (v["y_max"] - v["y_min"]) and (
+                        abs(v["x_min"] - s_["x_max"]) <= 16.0 or abs(v["x_max"] - s_["x_min"]) <= 16.0)
+                    if encosta_y or encosta_x:
+                        shafts.append(dict(v, so_x=False))
+                        break
 
         def _linha_ja_existe(p1, p2, tol=1.5):
             s = normalizar_segmento(p1, p2)
@@ -1460,7 +1804,7 @@ class AlvenariaDwgBuilder:
                 _adicionar_linha((x_min, y_max), (x_max, y_min))
 
             # 3. Bordas ortogonais do retângulo do shaft (para garantir contorno fechado)
-            bordas = [
+            bordas = [] if s.get("so_x") else [
                 ((x_min, y_min), (x_max, y_min)),
                 ((x_min, y_max), (x_max, y_max)),
                 ((x_min, y_min), (x_min, y_max)),
@@ -1817,7 +2161,11 @@ class AlvenariaDwgBuilder:
             dy_min = (y_topo_selo + 30.0) - y_base_leg
             if dy_leg < dy_min:
                 dy_leg = dy_min
-        y_max_coluna = (max(ys_lat + ([555.6] if bounds_planta and bounds_planta[1] < 3000.0 else [])) + dy_leg) if ys_lat else None
+        # Topo da borda da legenda: 555.6 só quando a referência tem conteúdo acima da divisória do
+        # título (495.0). Se ela termina na divisória, o topo é a própria divisória; senão sobraria
+        # uma célula vazia acima do título "LEGENDA - BLOCOS CERÂMICOS".
+        y_leg_top_ref = 555.6 if (not ys_lat or max(ys_lat) > 495.0 + 1.0) else 495.0
+        y_max_coluna = (max(ys_lat + ([y_leg_top_ref] if bounds_planta and bounds_planta[1] < 3000.0 else [])) + dy_leg) if ys_lat else None
 
         for item in elementos_referencia:
             el = item["tipo"]
@@ -1845,9 +2193,17 @@ class AlvenariaDwgBuilder:
 
         # Garante o fechamento da borda completa da LEGENDA - BLOCOS CERAMICOS (Nivel 0, Cor 7)
         # APENAS se os limites da planta forem compativeis com as coordenadas do Edificio 054 (bx_max < 3000)
-        if bounds_planta and bounds_planta[1] < 3000.0:
+        # Se a referência já traz a borda lateral da legenda (linha vertical longa em x ≈ 3800), ela
+        # vem junto com os elementos copiados; redesenhar aqui duplicaria a moldura, levemente deslocada.
+        ref_tem_borda_leg = any(
+            item["tipo"] in ["Linha", "Indefinido"] and item["nivel"] == 0
+            and abs(item["x1"] - 3800.3) < 3.0 and abs(item["x2"] - 3800.3) < 3.0
+            and abs(item["y2"] - item["y1"]) >= 300.0
+            for item in elementos_referencia
+        )
+        if bounds_planta and bounds_planta[1] < 3000.0 and not ref_tem_borda_leg:
             x_leg_0, x_leg_1 = 3800.3, 4290.8
-            y_leg_top = 555.6 + dy_leg
+            y_leg_top = y_leg_top_ref + dy_leg
             y_leg_head = 495.0 + dy_leg
             y_leg_bot = -28.2 + dy_leg
             dwg.draw.level = 0
