@@ -1,286 +1,156 @@
-# AUTQS — Plataforma de IA Autônoma para TQS V25
+# AUTQS
 
-O **AUTQS** é uma plataforma inovadora que integra agentes autônomos de Inteligência Artificial ao ecossistema do software **TQS V25** através da biblioteca nativa `TQSPythonInterface` (64-bit).
+Automação de projeto estrutural para o **TQS V25**, com 15 *skills* de engenharia acessíveis por **chat em linguagem natural** ou por **linha de comando**. O AUTQS lê os dados do edifício pela `TQSPythonInterface` (64-bit), faz os cálculos localmente e emite pranchas em **DWG nativo** no padrão do TQS.
 
-A plataforma foi desenvolvida para automatizar processos de engenharia estrutural de ponta a ponta: extração de dados, cálculo de baricentros analíticos, leitura de esforços de pórtico espacial, emissão de pranchas em **.DWG nativo** e suporte a consultas técnicas via **Chat com IA Generativa**.
+> A IA generativa (Google Gemini) só interpreta o pedido e responde dúvidas conceituais. Todos os números (baricentros, reações, taxas, índices) vêm de leitura e cálculo diretos dos arquivos do TQS, sem passar pelo modelo de linguagem.
 
----
+## Sumário
 
-## 📑 Sumário
-1. [Principais Recursos](#-principais-recursos)
-2. [Universalidade: Como Funciona para Qualquer Edifício](#-universalidade-como-funciona-para-qualquer-edifício)
-3. [Extração Oficial de Cargas (Padrão PORLID)](#-extração-oficial-de-cargas-padrão-porlid)
-4. [Interfaces de Chat e Uso](#-interfaces-de-chat-e-uso)
-   - [Opção 1: Interface Web Visual (Streamlit)](#opção-1-interface-web-visual-streamlit)
-   - [Opção 2: Chat no Terminal (CLI)](#opção-2-chat-no-terminal-cli)
-   - [Opção 3: Comandos Rápidos de Linha de Comando](#opção-3-comandos-rápidos-de-linha-de-comando)
-5. [Modelo de IA Integrado (Google Gemini Gratuito)](#-modelo-de-ia-integrado-google-gemini-gratuito)
-6. [Estrutura do Projeto e Arquivos de Referência](#-estrutura-do-projeto-e-arquivos-de-referência)
-7. [Requisitos do Sistema](#-requisitos-do-sistema)
-
+1. [O que o AUTQS faz](#o-que-o-autqs-faz)
+2. [Requisitos](#requisitos)
+3. [Instalação](#instalação)
+4. [Como usar](#como-usar)
+5. [Como o edifício é encontrado](#como-o-edifício-é-encontrado)
+6. [Segurança: aprovação e backups](#segurança-aprovação-e-backups)
+7. [Planta de cargas (PORLID)](#planta-de-cargas-porlid)
+8. [Arquitetura do projeto](#arquitetura-do-projeto)
+9. [Testes](#testes)
+10. [Licença](#licença)
 
 ---
 
-## 🚀 Principais Recursos
+## O que o AUTQS faz
 
-- **Extração Paramétrica Automática**: Identifica todos os pilares que nascem no pavimento de fundação (sejam 4 ou mais de 150 pilares).
-- **Cálculo Analítico de Baricentros ($X_{cg}, Y_{cg}$)**: Integração exata de polígonos fechados (fórmula de Gauss/Shoelace) para seções retangulares, quadradas, em "L", "T" ou qualquer formato poligonal.
-- **Leitura Real de Esforços do Pórtico Espacial**: Extrai $N_k, F_x, F_y, M_x, M_y$ para cada pilar a partir dos relatórios vetoriais (`PORLIS2.LST`).
-- **Geração de .DWG Nativo Binário (AC1006)**: Utiliza a tecnologia `TQSDwg` para produzir pranchas oficiais com todos os níveis de penas, fontes, estilos e cores padrão do TQS.
-- **Diagramação e Molduras Inteligentes**: Seleciona automaticamente o menor formato catalogado oficial do TQS (`D:\TQSW\SUPORTE\NGE\MOLDURAS`: A2, A1, A0, 105-60, 140-60, 150-70, etc.) em escala 1:50, com margem de encadernação de 25 mm e área reservada para o selo/carimbo da empresa.
-- **Anti-Colisão de Textos**: Rótulos e dimensões posicionados fora do polígono dos pilares, com detecção automática de pilares gêmeos em juntas de dilatação (< 65 cm).
+| Case | Skill | Entrega | Opção da CLI |
+| :--- | :--- | :--- | :--- |
+| 01 | Planta de cargas | Baricentros, reações do pórtico e tabela PORLID em DWG | `--edificio` |
+| 02 | Processamento | Dispara e acompanha o processamento no TQS; detecta tarefas batch que falharam | `--processar` |
+| 03 | Formas de alvenaria | Planta da 1ª fiada a partir do Alvest, com corte explodido e coluna técnica na moldura | `--formas-alvenaria` |
+| 04 | Otimização de pilares | Diagnóstico, análise de seção e propostas de nova seção com economia | `--analisar-pilares`, `--otimizar-pilares` |
+| 05 | Consistência da planta | Apoios nulos, nós fora do pilar, vigas sem apoio | `--consistencia` |
+| 06 | Análise de vigas | Seção e esforços, super/subdimensionamento, seção sugerida e flecha | `--analisar-vigas` |
+| 07 | Comparação de formas | Diferenças entre duas plantas, com sobreposição colorida em DWG | `--comparar-formas` |
+| 08 | Estabilidade global | GamaZ, FAVt, Alfa e deslocamentos de vento (NBR 6118) | `--estabilidade` |
+| 09 | Auditoria de lajes | Lajes, grelhas, balanços e risco de flecha excessiva | `--auditar-lajes` |
+| 10 | Quantitativos | Concreto, formas, aço, índices de consumo e pegada de carbono | `--quantitativos` |
+| 11 | Memorial de cálculo | Memorial descritivo e justificativo em Markdown e HTML | `--memorial` |
+| 12 | Limpeza de arquitetura | Higieniza DWG/DXF para uso como referência `Geo_*.DWG` | `--limpar-arq` |
+| 13 | Geometria CA | Prancha `GEO_<PAVIMENTO>.DWG` com rótulos de pilar sem colisão, marcação de contrapiso e várias plantas por prancha | `--geometria-ca` |
+| 14 | Corte esquemático | Corte com resistências dos materiais, sempre explodido | chat |
+| 15 | Revisão de plantas | Lista pranchas, emite revisões e fases no `.CPL`, preenche carimbo e plota PDF/DXF | `--revisoes`, `--emitir-revisao`, `--conferir-revisao`, `--plotar-revisao`, `--preencher-carimbo` |
 
 ---
 
-## 🌐 Universalidade: Como Funciona para Qualquer Edifício
+## Requisitos
 
-O AUTQS é **completamente agnóstico** ao projeto. Você pode solicitar a planta de cargas de qualquer obra:
+- Windows 10 ou 11 (64-bit).
+- TQS V23, V24 ou V25 instalado (o caminho é detectado pelo Registro ou por varredura de discos).
+- Python 3.10+ **64-bit**, necessário para as DLLs x64 do TQS.
+- Dependências em `requirements.txt`: `requests`, `python-dotenv`, `ezdxf`, `streamlit`, `pandas`, `plotly`, `PyMuPDF`.
+- Chave gratuita da API Gemini (somente para o chat). A CLI de comandos diretos funciona sem ela.
 
-```mermaid
-flowchart TD
-    A["Entrada do Usuário<br/>(Código '054', Nome Parcial ou Caminho)"] --> B["TQSBuildingReader<br/>Varredura em C:\TQS e D:\TQS"]
-    B --> C["Localização do Pavimento de Fundação<br/>(FUNDA, BALDRAME, BLOCO, etc.)"]
-    C --> D["Extração da Geometria (CARDWG2.LST)<br/>Vértices e Baricentros Analíticos"]
-    D --> E["Extração das Reações (PORLIS2.LST)<br/>Esforços Axiais, Horizontais e Momentos"]
-    E --> F["Montagem Gráfica & Moldura Oficial TQS<br/>(Catálogo NGE: A1, A0, 105-60, 140-60, etc.)"]
-    F --> G["Gravação do .DWG Nativo<br/>1. Na pasta ESPACIAL do Edifício no TQS<br/>2. No diretório local do projeto"]
+## Instalação
+
+```powershell
+git clone <URL_DO_REPOSITORIO>
+cd AUTQS
+py -3-64 -m pip install -r requirements.txt
+copy .env.example .env
 ```
 
-### Como o leitor encontra seu edifício:
-1. **Por código numérico**: `054`, `049`, etc.
-2. **Por nome ou substring**: `"Visconde"`, `"Camboatés"`, `"Torre A"`.
-3. **Por caminho absoluto**: `C:\TQS\Meu_Edificio` ou qualquer pasta de rede.
+Edite o `.env` e informe a chave obtida no [Google AI Studio](https://aistudio.google.com/):
 
-> [!NOTE]
-> **Pré-requisito no TQS**: Para edifícios de concreto armado, o edifício precisa ter sido calculado pelo menos uma vez no TQS (**Processamento Global** ou **Pórtico Espacial**) para que o TQS gere os arquivos da pasta `ESPACIAL` (`CARDWG2.LST`, `PORLIS2.LST` e `PORLID.DWG`). Caso contrário, o sistema emite um diagnóstico explicando a ação necessária.
+```env
+GEMINI_API_KEY=sua_chave_aqui
+```
 
----
+A biblioteca `TQSPythonInterface` está em `src/reference/` e é carregada automaticamente, mesmo que o TQS não a tenha registrado no Python. O `.env` não é versionado.
 
-## 📊 Extração Oficial de Cargas (Padrão PORLID Universal)
+## Como usar
 
-A tabela de cargas gerada pelo AUTQS é **100% idêntica ao relatório e prancha oficial do TQS (`PORLID.DWG` e `GEO_CARGAS.DWG`)** gerado na pasta `ESPACIAL`.
+Os atalhos `autqs.bat` e `autqs-chat.bat` localizam o Python 64-bit e configuram o `PYTHONPATH` sozinhos.
 
-### 1. O que é o PORLID no TQS?
-No TQS, a emissão da tabela de cargas nas fundações é controlada pela tarefa batch **`TaskLoadsReport`** (Script `PORLID`, Task ID 4, implementada em `TQSExec.py`).
-- Quando o engenheiro solicita a planta de cargas ou relatório de cargas no TQS (menu *Pórtico Espacial > Cargas nas Fundações > Planta de Cargas*), o programa `FPORLID.EXE` processa as envoltórias do modelo estrutural.
-- As combinações críticas ativas são configuradas no arquivo `PORLID3.DAT` de cada edifício. Dependendo do projeto, o edifício pode ter configurado:
-  - **1 Caso Crítico**: (ex: `Visconde do Herval 054` com `CASO 1 - FZ MAX`).
-  - **Múltiplos Casos Críticos**: (ex: `Jardim Europa 055` com **6 casos**: `FZ MAX`, `MX MAX`, `MY MAX`, `FZ MIN`, `MX MIN`, `MY MIN`).
-- O TQS gera `ESPACIAL/PORLID.TXT` (exportação tabulada) e `ESPACIAL/PORLID.DWG` (desenho vetorial) contendo todos os casos ativos.
+### Chat web (Streamlit)
 
-### 2. Estrutura Oficial de 7 Componentes por Caso:
-Diferente de tabelas simplificadas, cada bloco de caso contém rigorosamente **7 colunas**:
-1. **`PILAR / Elem`**: Identificador do elemento de fundação (`P1`, `P1014`, `B1`, `PC2`, etc.).
-2. **`Fz (tf)`**: Força vertical axial atuante (compressão/tração).
-3. **`Fx (tf)`**: Força horizontal na direção do eixo global X.
-4. **`Fy (tf)`**: Força horizontal na direção do eixo global Y.
-5. **`Mx (tfm)`**: Momento fletor em torno do eixo X.
-6. **`My (tfm)`**: Momento fletor em torno do eixo Y.
-7. **`Mz (tfm)`**: Momento torsor / em torno do eixo Z.
+```powershell
+.\autqs-chat.bat
+```
 
-### 3. Como o AUTQS Opera Dinamicamente:
-- O módulo **`TQSPorlidReader`** (`src/tqs_adapter/porlid_reader.py`) lê dinamicamente todos os casos de `ESPACIAL/PORLID.TXT` (estratégia primária rápida e exata) com fallback transparente para parsing vetorial de `ESPACIAL/PORLID.DWG`.
-- Detecta o número exato de combinações ativas ($1, 2, 4, 6\dots$) e os dados de cada elemento para cada combinação.
-- O construtor gráfico **`TQSDwgPlantaDeCargasBuilder`** desenha a tabela adaptada:
-  - **Múltiplos Casos**: desenha todos os blocos de casos lado a lado (ex: 6 blocos paralelos), com cada pilar alinhado na mesma linha horizontal através de todos os casos (exatamente como em `GEO_CARGAS.DWG`).
-  - **Caso Único**: auto-dimensiona em 2 colunas paralelas compactas para economizar espaço de folha.
-  - **Observações Detalhadas**: a seção de notas lista automaticamente a descrição e fórmula de cada caso crítico presente.
+Abre `http://localhost:8501` com chat, seletor de obras (lista os edifícios de `C:\TQS` e `D:\TQS` com o estado de cálculo), mapa 2D dos pilares, tabela ordenável e download do DWG ou abertura direta no editor gráfico do TQS.
 
----
+### Chat no terminal
 
-
-## 💬 Interfaces de Chat e Uso
-
-### Opção 1: Interface Web Visual (Streamlit)
-A forma mais rica e intuitiva para o engenheiro interagir com o projeto.
-
-#### Como iniciar:
-Dê um **duplo clique** no arquivo:
-👉 `autqs-chat.bat`
-
-*(Ou no terminal: `.\autqs-chat.bat`)*
-
-O sistema abrirá automaticamente o navegador em `http://localhost:8501`.
-
-#### O que você encontra na Interface Web:
-- **Chat Interativo**: Digite perguntas como:
-  - *"Gere a planta de cargas do edifício 054"*
-  - *"Quais são os 5 pilares com maior carga axial?"*
-  - *"Tem algum pilar com esforço de tração?"*
-  - *"Quais edifícios tenho disponíveis no TQS?"*
-- **Barra Lateral com Seletor de Obras**: Lista todos os edifícios de `C:\TQS` e `D:\TQS` com status em tempo real (`● Pronto` ou `▲ Requer Processamento`).
-- **Botões de Ação Rápida**: `📐 Gerar DWG`, `🏆 Top Cargas`, `⚠️ Ver Tração`, `🏢 Listar Obras`.
-- **Mapa Interativo 2D (Plotly)**: Visualização da posição real dos pilares na fundação, com bolhas dimensionadas e coloridas conforme a carga axial $N_k$.
-- **Tabela Dinâmica**: Tabela de pilares com ordenação por qualquer coluna, busca e resumo estatístico.
-- **Download e Abertura em 1 Clique**: Baixe o arquivo `.DWG` ou clique em **"Abrir no Editor Gráfico TQS (EAGW)"**.
-
----
-
-### Opção 2: Chat no Terminal (CLI)
-Para quem prefere interagir direto pelo prompt de comando ou PowerShell sem abrir navegador:
-
-```cmd
+```powershell
 .\autqs.bat --chat
 ```
 
-Exemplo de uso:
-```text
-=================================================================
-   AUTQS AGENT - CHAT INTERATIVO DE ENGENHARIA ESTRUTURAL
-=================================================================
-Converse em linguagem natural com o TQS V25.
-Digite 'sair' para encerrar a sessão.
+Exemplos de pedido: *"gere a planta de cargas do edifício 054"*, *"quais os 5 pilares com maior carga axial?"*, *"analise as vigas do pavimento 2"*.
 
-[Engenheiro] > quais edificios tenho no TQS?
-[AUTQS Agent]: Lista todos os edifícios e seu status de cálculo...
+### Comandos diretos
 
-[Engenheiro] > gere a planta de cargas do edificio 054
-[AUTQS Agent]: 🎯 Planta de Cargas gerada com 69 pilares em PLANTA_DE_CARGAS_054.dwg!
-
-[Engenheiro] > sair
+```powershell
+.\autqs.bat --listar                                   # edifícios encontrados
+.\autqs.bat --edificio 054                             # planta de cargas
+.\autqs.bat --edificio 054 --processar                 # processa (portico_cargas; ou "global")
+.\autqs.bat --edificio 054 --formas-alvenaria
+.\autqs.bat --edificio 055 --geometria-ca
+.\autqs.bat --edificio 054 --analisar-pilares
+.\autqs.bat --edificio 054 --analisar-vigas --viga V21
+.\autqs.bat --edificio 054 --estabilidade
+.\autqs.bat --edificio 054 --quantitativos
+.\autqs.bat --edificio 054 --memorial
+.\autqs.bat --edificio 055 --revisoes                  # pranchas e status das revisões
+.\autqs.bat --edificio 055 --emitir-revisao --prancha 0601 --simular
+.\autqs.bat --tools                                    # ferramentas expostas ao agente
+.\autqs.bat --help                                     # todas as opções
 ```
 
----
+## Como o edifício é encontrado
 
-### Opção 3: Comandos Rápidos de Linha de Comando
+`--edificio` aceita um **código** (`054`), um **nome ou trecho** (`"Visconde"`) ou um **caminho absoluto** (`C:\TQS\Meu_Edificio`, inclusive em rede). A busca percorre `C:\TQS` e `D:\TQS`.
 
-Você também pode disparar comandos diretos pelo terminal:
+Para as skills que leem resultados do pórtico espacial, o edifício precisa ter sido calculado ao menos uma vez no TQS (pasta `ESPACIAL` com `CARDWG2.LST`, `PORLIS2.LST` e `PORLID.DWG`). Sem isso, o AUTQS explica o que falta, e o Case 02 pode disparar o processamento.
 
-```cmd
-:: Listar todos os edifícios detectados no TQS
-.\autqs.bat --listar
+## Segurança: aprovação e backups
 
-:: Gerar a planta de cargas de um edifício específico (DWG nativo)
-.\autqs.bat --edificio 054
-.\autqs.bat --edificio "Visconde do Herval"
+- Nada é criado, editado ou processado no TQS sem aprovação explícita. Alterações no modelo e disparos de processamento pedem confirmação; `--sim` aprova automaticamente, então use com cuidado.
+- Antes de sobrescrever um arquivo do TQS, o AUTQS grava uma cópia na subpasta `backup_claude`, ao lado do original (`src/core/backup.py`).
+- A emissão de revisões mostra uma prévia antes de gravar no `.CPL`. Com `--simular`, tudo é gerado em pasta temporária, sem tocar no TQS.
 
-:: Listar ferramentas (Tools/Function Calling) registradas no agente
-.\autqs.bat --tools
-```
+## Planta de cargas (PORLID)
 
----
+A tabela de cargas reproduz o relatório oficial do TQS (`PORLID.DWG` / `GEO_CARGAS.DWG`), gerado pela tarefa batch `TaskLoadsReport`. O `TQSPorlidReader` lê todos os casos críticos ativos em `ESPACIAL/PORLID.TXT`, com *fallback* para o parsing vetorial do `PORLID.DWG`. O número de casos varia por obra: 1 em alguns edifícios, 6 em outros (`FZ MAX`, `MX MAX`, `MY MAX`, `FZ MIN`, `MX MIN`, `MY MIN`).
 
-## 🤖 Modelo de IA Integrado (Google Gemini Gratuito)
+Cada caso tem 7 colunas: elemento, `Fz`, `Fx`, `Fy` (tf), `Mx`, `My`, `Mz` (tfm). Os baricentros dos pilares são calculados pela fórmula de Gauss (*shoelace*) sobre o polígono da seção, valendo para retangulares, em L, em T ou qualquer formato. O construtor `TQSDwgPlantaDeCargasBuilder` desenha todos os casos lado a lado, com cada pilar na mesma linha, ou em duas colunas compactas quando há um só caso. A folha é o menor formato do catálogo de molduras do TQS que comporta o desenho, com o selo reservado, e a seção de notas descreve cada caso.
 
-O AUTQS utiliza uma arquitetura híbrida de Inteligência Artificial:
-
-| Modo | Modelo | Descrição |
-| :--- | :--- | :--- |
-| **IA Generativa (Nuvem)** | **Google Gemini 3.6 Flash** | Responde a dúvidas teóricas e conceituais de engenharia (NBR 6118, NBR 6122, estabilidade global, alívio de cargas, armaduras) e contextualiza as respostas com os dados do edifício ativo. |
-| **Motor Estrutural Local** | **AUTQS Core Engine** | Despacha as chamadas das DLLs do TQS com 100% de exatidão matemática, calculando baricentros e reações sem risco de alucinação de números. |
-
-### Configuração da Chave Gemini:
-A chave é salva de forma segura no arquivo `.env` na raiz do projeto:
-```env
-GEMINI_API_KEY=sua_chave_aqui
-```
-
-- **Cota Gratuita:** 15 requisições por minuto e até 1.500 requisições por dia via [Google AI Studio](https://aistudio.google.com).
-- **Sem consumo de hardware:** As consultas à IA não sobrecarregam sua placa de vídeo (GTX 1050 Ti), deixando seu computador 100% livre para o processamento do TQS.
-- **Fallback Automático:** Caso um modelo da nuvem esteja instável, o sistema alterna automaticamente entre `gemini-3.6-flash`, `gemini-3.1-flash-lite` e `gemini-3.8-flash`.
-
----
-
-## 📁 Estrutura do Projeto e Arquivos de Referência
+## Arquitetura do projeto
 
 ```
-Projeto AUTQS/
-├── .env                         # Configurações de ambiente e chaves de API
-├── autqs.bat                    # Atalho do CLI configurado para Python 64-bit
-├── autqs-chat.bat               # Atalho executável da Interface Web Streamlit
-├── GEO_CARGAS.DWG               # Template de referência oficial TQS (AC1006)
-├── PLANTA_DE_CARGAS_054.DWG     # Desenho gerado nativo para o Edifício 054
+AUTQS/
+├── autqs.bat, autqs-chat.bat     # atalhos da CLI e do chat web
+├── .env.example                  # modelo de configuração
+├── COTREL.DAT, EAGCRIT.DAT       # cotas relativas e critérios do editor gráfico
 ├── src/
-│   ├── agent/
-│   │   ├── chat_agent.py        # Agente inteligente de conversação
-│   │   ├── gemini_client.py     # Cliente resiliente da API Google Gemini
-│   │   ├── orchestrator.py      # Orquestrador cognitivo e despacho de comandos
-│   │   └── tools.py             # Registro de ferramentas (Function Calling)
-│   ├── core/
-│   │   └── models.py            # Modelos de domínio (Pilar, Baricentro, Esforços, PORLID)
-│   ├── drawing/
-│   │   ├── tqs_dwg_builder.py   # Construtor binário nativo TQS .DWG (AC1006 com tabela PORLID)
-│   │   └── sheet_builder.py     # Fallback de desenho vetorial DXF
-│   ├── reference/               # 📚 Arquivos oficiais da TQSPythonInterface (TQS V25)
-│   │   ├── TQSBuild.py          # Dados de projeto e geometria do edifício
-│   │   ├── TQSDwg.py            # Manipulador vetorial de arquivos DWG (desenho, iteração, penas)
-│   │   ├── TQSEag.py            # Comandos de edição gráfica
-│   │   ├── TQSExec.py           # Automação de tarefas em batch (TaskLoadsReport / PORLID)
-│   │   ├── TQSGeo.py            # Primitivas geométricas (pontos, linhas, arcos)
-│   │   ├── TQSModel.py          # Modelo numérico estrutural
-│   │   └── ...                  # Demais módulos oficiais TQS
-│   ├── skills/
-│   │   └── case_01_planta_cargas/ # Habilidade da Planta de Cargas e Locação
-│   │       ├── geometry.py      # Algoritmos analíticos de baricentro poligonal
-│   │       └── skill.py         # Pipeline de execução do Caso 1
-│   ├── tqs_adapter/
-│   │   ├── building_reader.py   # Leitor universal de edifícios (CARDWG2, PORLIS2)
-│   │   ├── porlid_reader.py     # Leitor nativo do relatório de cargas oficial (PORLID.DWG)
-│   │   └── tqs_env.py           # Configuração de PATH e DLLs nativas 64-bit do TQS
-│   └── ui/
-│       ├── chat_app.py          # Aplicação Web Streamlit (Interface Visual com aba PORLID)
-│       └── cli.py               # Interface de Linha de Comando (CLI & REPL Chat)
+│   ├── agent/                    # chat, cliente Gemini, orquestrador, roteador de intenções, tools
+│   ├── core/                     # modelos de domínio e backup
+│   ├── drawing/                  # construtores de DWG: cargas, alvenaria, geometria CA, moldura
+│   ├── reference/                # módulos oficiais da TQSPythonInterface
+│   ├── skills/                   # case_01 ... case_15 e base_skill.py
+│   ├── tqs_adapter/              # leitura de edifícios e PORLID, processamento, edição do modelo
+│   └── ui/                       # chat_app (Streamlit) e cli
+├── tests/                        # testes pytest por skill
+└── scratch/                      # rascunhos avulsos, fora da aplicação
 ```
 
+O `roteador.py` concentra o mapeamento de pedidos em linguagem natural para skills, compartilhado pelo chat e pelo orquestrador. Cada skill implementa `BaseSkill` e é registrada como *tool* de function calling.
 
----
+## Testes
 
-## 💻 Como Usar em Outros Computadores (Passo a Passo)
-
-O AUTQS foi preparado para ser **100% portável**. Você pode clonar o repositório em qualquer computador com Windows e TQS instalado:
-
-### 1. Clonar o Repositório
-```bash
-git clone <URL_DO_SEU_REPOSITORIO_GITHUB>
-cd "Projeto AUTQS"
+```powershell
+py -3-64 -m pytest
 ```
 
-### 2. Instalar as Dependências Python
-Certifique-se de usar o **Python 64-bit** (versão 3.10, 3.11 ou 3.12):
-```bash
-pip install -r requirements.txt
-```
-*(ou `py -3-64 -m pip install -r requirements.txt`)*
-
-> [!NOTE]
-> **Biblioteca TQS integrada:** O pacote oficial da biblioteca Python do TQS já está incluído dentro da pasta `src/reference/` com fallback automático. Mesmo se o TQS não tiver registrado o pacote no `site-packages` do seu Python, o sistema detecta e carrega automaticamente!
-
-### 3. Configurar a Chave da IA (.env)
-Copie o arquivo de exemplo `.env.example` para `.env`:
-```bash
-copy .env.example .env
-```
-Abra o arquivo `.env` e insira sua chave da API do Google Gemini (gratuita):
-```env
-GEMINI_API_KEY=sua_chave_aqui
-```
-*(Obtenha gratuitamente em [Google AI Studio](https://aistudio.google.com/)).*
-
-### 4. Executar
-Você pode rodar por qualquer uma das opções:
-- **Interface Web de Chat (Dashboard no navegador):**
-  Dê duplo clique em `autqs-chat.bat`
-- **Linha de Comando (CLI):**
-  Dê duplo clique em `autqs.bat` ou execute:
-  ```bash
-  autqs.bat --edificio 054
-  autqs.bat --edificio "Jardim Europa"
-  ```
-
----
-
-## ⚙️ Requisitos do Sistema
-
-- **Sistema Operacional:** Windows 10 ou 11 (64-bit).
-- **TQS:** TQS V23, V24 ou V25 instalado em qualquer unidade de disco (`C:\TQSW`, `D:\TQSW`, `E:\TQSW`, etc.). O sistema detecta o caminho automaticamente via Registro do Windows ou varredura de discos.
-- **Python:** Python 3.10+ de **64 bits** (obrigatório para compatibilidade com as DLLs x64 do TQS).
-- **Dependências:** Listadas em `requirements.txt` (`streamlit`, `plotly`, `pandas`, `requests`, `python-dotenv`, `ezdxf`).
-
-> [!TIP]
-> Os inicializadores `autqs.bat` e `autqs-chat.bat` detectam automaticamente o interpretador Python 64-bit instalado no seu sistema (`py -3-64`, `Program Files` ou `AppData`), configuram o `PYTHONPATH` e iniciam a aplicação sem necessidade de configurações manuais.
-
-
----
+> Alguns testes, como `tests/test_geometria_ca.py`, regravam arquivos GEO de edifícios reais do TQS. Leia-os antes de rodar em uma máquina com projetos em andamento.
 
 ## Licença
 
