@@ -126,7 +126,7 @@ class RevisaoPlantasSkill(BaseSkill):
             if acao == "preencher":
                 return self._preencher(caminho_ed, planta, regras, simular, aprovado, avisos_resolucao, variaveis)
             if acao == "plotar":
-                return self._plotar(caminho_ed, planta, regras, simular, aprovado, forcar, avisos_resolucao)
+                return self._plotar(caminho_ed, planta, regras, simular, aprovado, forcar, avisos_resolucao, variaveis)
             return self._erro(f"Ação '{acao}' desconhecida. Use 'listar', 'emitir', 'preencher', 'plotar' ou 'conferir'.")
         except (ErroCPL, ErroNomenclatura, ErroPlotagem, FileNotFoundError, ValueError) as e:
             return self._erro(str(e))
@@ -578,11 +578,12 @@ class RevisaoPlantasSkill(BaseSkill):
     # Plotar (PDF e DXF da revisão atual pelo motor de plotagem do TQS)
     # ======================================================================
     def _plotar(self, caminho_ed: str, pl: PlantaCPL, regras: RegrasNomenclatura,
-                simular: bool, aprovado: bool, forcar: bool, avisos: List[str]) -> Dict[str, Any]:
+                simular: bool, aprovado: bool, forcar: bool, avisos: List[str],
+                variaveis: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         from src.skills.case_15_revisao_plantas.plotagem import plotar_prancha
 
         avisos = list(avisos)
-        res = plotar_prancha(pl, regras, caminho_ed)
+        res = plotar_prancha(pl, regras, caminho_ed, variaveis=variaveis)
         nome = res["nome_saida"]
         destino_pdf = os.path.join(pl.pasta, nome + ".PDF")
         carimbo = res.get("carimbo")
