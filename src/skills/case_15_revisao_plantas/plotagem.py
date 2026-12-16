@@ -74,7 +74,7 @@ def _dimensoes_folha(pl: PlantaCPL) -> Optional[tuple]:
 
 
 def montar_pasta_plotagem(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edificio: str,
-                          pasta_trabalho: str) -> Dict[str, Any]:
+                          pasta_trabalho: str, variaveis: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Monta a cópia da prancha (carimbo preenchido + .CPL com caminhos absolutos) na pasta de trabalho."""
     from src.skills.case_15_revisao_plantas import carimbo as cb
 
@@ -93,7 +93,8 @@ def montar_pasta_plotagem(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edi
     for d in pl.desenhos():
         alvo = d.caminho_absoluto(pl.pasta)
         if d.tipo == TIPO_CARIMBO:
-            carimbo = cb.preencher_carimbo(pl, regras, caminho_edificio, os.path.join(plantas, os.path.basename(alvo)))
+            carimbo = cb.preencher_carimbo(pl, regras, caminho_edificio, os.path.join(plantas, os.path.basename(alvo)),
+                                         sobrescrever=variaveis)
             alvo = carimbo["caminho"]
         elif not os.path.isfile(alvo):
             faltando.append(alvo)
@@ -226,7 +227,7 @@ def verificar_dxf(dxf: str) -> Dict[str, Any]:
 
 def plotar_prancha(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edificio: str,
                    pasta_trabalho: Optional[str] = None, timeout: int = TIMEOUT_PADRAO_S,
-                   formatos=FORMATOS_PADRAO) -> Dict[str, Any]:
+                   formatos=FORMATOS_PADRAO, variaveis: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Plota a revisão atual da prancha (PDF e DXF por padrão) numa pasta temporária (nada é gravado no edifício)."""
     numero = pl.revisao_atual
     if numero is None:
@@ -235,7 +236,7 @@ def plotar_prancha(pl: PlantaCPL, regras: RegrasNomenclatura, caminho_edificio: 
     if "PDF" not in formatos:
         formatos.insert(0, "PDF")
     trabalho = pasta_trabalho or tempfile.mkdtemp(prefix="AUTQS_plot_")
-    montagem = montar_pasta_plotagem(pl, regras, caminho_edificio, trabalho)
+    montagem = montar_pasta_plotagem(pl, regras, caminho_edificio, trabalho, variaveis)
     nome = regras.nome_arquivo_revisao(pl.id, numero)
     arquivos: Dict[str, str] = {}
     for formato in formatos:
