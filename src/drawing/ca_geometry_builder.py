@@ -166,6 +166,7 @@ LARGURA_CARACTERE = 0.72
 ALTURA_UTIL = 0.8   # altura dos algarismos/maiúsculas, em alturas de texto
 FOLGA_ROTULO = 7.0  # distância rótulo-pilar usada pelo TQS (cm)
 TOLERANCIA_TOQUE = 1.0  # encostos menores que isso (cm) não contam como conflito
+DESLOCAMENTO_MAX_ROTULO = 150.0  # um rótulo de pilar nunca anda mais que isso (cm, |dx|+|dy|)
 
 
 def _caixa_texto(x: float, y: float, h: float, ang: float, n: int) -> Tuple[float, float, float, float]:
@@ -216,6 +217,9 @@ def resolver_rotulos_pilares(dwg: Any, na_estrutura) -> List[Dict[str, Any]]:
                     xs = [p[0] for p in pts]
                     ys = [p[1] for p in pts]
                     pilares.append((min(xs), min(ys), max(xs), max(ys)))
+            elif n == "Circulo" and it.level in (3, 4) and na_estrutura(it.x1, it.y1):
+                r = it.radius  # pilar circular
+                pilares.append((it.x1 - r, it.y1 - r, it.x1 + r, it.y1 + r))
         if not it.Next():
             break
 
@@ -226,7 +230,7 @@ def resolver_rotulos_pilares(dwg: Any, na_estrutura) -> List[Dict[str, Any]]:
     grupos = []
     usados = set()
     for t in textos:
-        if t["level"] == 9 and abs(t["ang"]) < 0.01 and re.fullmatch(r"P\d+[A-Z]?", t["txt"].strip()):
+        if t["level"] == 9 and abs(t["ang"]) < 0.01 and re.fullmatch(r"P{1,2}\d+[A-Z]?", t["txt"].strip()):
             membros = [t] + [s for s in textos if s["level"] == 12 and abs(s["x"] - t["x"]) < 0.5
                              and 0 < t["y"] - s["y"] < 2.5 * t["h"] and abs(s["ang"]) < 0.01]
             cx = [m["caixa"] for m in membros]
@@ -296,6 +300,8 @@ def resolver_rotulos_pilares(dwg: Any, na_estrutura) -> List[Dict[str, Any]]:
             cands = candidatos(g)[:1] if passada == 1 else candidatos(g)
             for nx, ny in cands:
                 nova = (nx, ny, nx + (c[2] - c[0]), ny + (c[3] - c[1]))
+                if abs(nx - c[0]) + abs(ny - c[1]) > DESLOCAMENTO_MAX_ROTULO:
+                    continue  # pilar associado errado ou longe demais: não leva o rótulo para longe
                 if aceitavel(g, nova):
                     ddx, ddy = nx - c[0], ny - c[1]
                     for m in g["membros"]:
@@ -319,6 +325,140 @@ def resolver_rotulos_pilares(dwg: Any, na_estrutura) -> List[Dict[str, Any]]:
         dwg.draw.style = m["style"]
         dwg.draw.Text(m["nx"], m["ny"], m["h"], m["ang"], m["txt"])
     return movidos
+
+
+# ------------------------------------------------- textos sobrepostos (vigas, lajes)
+LARGURA_DETECCAO = 0.85   # largura média de caractere (em alturas) para detectar sobreposição visual
+PASSO_AJUSTE = 4.0        # passo do deslizamento ao longo da linha de base do texto (cm)
+ALCANCE_AJUSTE = 100.0    # deslizamento máximo (cm)
+# Quem se move primeiro numa colisão (menor = mexe primeiro). Rótulos de pilar (9 e 12) ficam
+# fixos aqui: quem cuida deles é resolver_rotulos_pilares.
+PRIORIDADE_MOVER = {11: 0, 13: 1, 10: 1, 8: 2}
+
+
+def _segmento_cruza_caixa(s, c) -> bool:
+    """Segmento ``s = (x1, y1, x2, y2)`` toca o retângulo ``c`` (Liang-Barsky)."""
+    x1, y1, x2, y2 = s
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-(x2 - x1), x1 - c[0]), (x2 - x1, c[2] - x1), (-(y2 - y1), y1 - c[1]), (y2 - y1, c[3] - y1)):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return False
+            continue
+        r = q / p
+        if p < 0:
+            if r > t1:
+                return False
+            t0 = max(t0, r)
+        else:
+            if r < t0:
+                return False
+            t1 = min(t1, r)
+    return True
+
+
+def resolver_textos_sobrepostos(dwg: Any, na_estrutura) -> Dict[str, Any]:
+    """
+    Desfaz textos sobrepostos na planta que não são rótulos de pilar:
+    - cópias idênticas (mesmo nível, texto, posição, altura e ângulo) perdem as repetições;
+    - numa colisão, o texto de menor prioridade (seção da viga, nome de laje, nome de viga)
+      desliza ao longo da própria linha de base (ou seja, ao longo da viga) até a primeira
+      posição sem texto, sem pilar e sem linha de contorno (nível 235) por cima.
+    Textos dentro de blocos (nível 0) só servem de obstáculo. Devolve o que foi movido,
+    o que foi removido e o que ficou sem posição livre.
+    """
+    import math
+    it = dwg.iterator
+    it.Begin()
+    textos, pilares, linhas = [], [], []
+    while True:
+        pos = it.GetElementReadPosition()
+        if pos:
+            n = it.elementName
+            if n == "Texto" and na_estrutura(it.x1, it.y1):
+                textos.append({"pos": pos, "level": it.level, "x": it.x1, "y": it.y1, "h": it.textHeight,
+                               "ang": it.textAngle, "txt": it.text, "cor": _cor_crua(dwg, pos), "style": it.style})
+            elif n == "Linha" and it.level == 235 and na_estrutura(it.x1, it.y1):
+                linhas.append((it.x1, it.y1, it.x2, it.y2))
+            elif n == "Polyline" and it.level in (2, 3, 4) and na_estrutura(it.x1, it.y1):
+                pts = [it.GetPolylinePt(i) for i in range(it.xySize)]
+                if len(pts) >= 4 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6:
+                    xs = [p[0] for p in pts]
+                    ys = [p[1] for p in pts]
+                    pilares.append((min(xs), min(ys), max(xs), max(ys)))
+            elif n == "Circulo" and it.level in (3, 4) and na_estrutura(it.x1, it.y1):
+                r = it.radius  # pilar circular
+                pilares.append((it.x1 - r, it.y1 - r, it.x1 + r, it.y1 + r))
+        if not it.Next():
+            break
+
+    fator =LARGURA_DETECCAO / LARGURA_CARACTERE
+
+    def caixa(x, y, t):
+        return _caixa_texto(x, y, t["h"], t["ang"], len(t["txt"]) * fator)
+
+    # 1. repetições idênticas
+    removidos, vistos = [], set()
+    vivos = []
+    for t in textos:
+        k = (t["level"], t["txt"], round(t["x"], 1), round(t["y"], 1), round(t["h"], 1), round(t["ang"], 1))
+        if k in vistos and t["level"] != 0:
+            removidos.append(t)
+        else:
+            vistos.add(k)
+            vivos.append(t)
+    for t in vivos:
+        t["caixa"] = caixa(t["x"], t["y"], t)
+
+    def livre(t, nova):
+        if any(o is not t and _sobrepoe(nova, o["caixa"], TOLERANCIA_TOQUE) for o in vivos):
+            return False
+        if any(_sobrepoe(nova, p) for p in pilares):
+            return False
+        miolo = (nova[0] + 1.0, nova[1] + 1.0, nova[2] - 1.0, nova[3] - 1.0)
+        return not any(_segmento_cruza_caixa(s, miolo) for s in linhas)
+
+    def conflitos(t):
+        return [o for o in vivos if o is not t and _sobrepoe(t["caixa"], o["caixa"], TOLERANCIA_TOQUE)]
+
+    movidos, sem_posicao = [], []
+    ordem = sorted((t for t in vivos if t["level"] in PRIORIDADE_MOVER),
+                   key=lambda t: (PRIORIDADE_MOVER[t["level"]], t["x"], t["y"]))
+    for t in ordem:
+        cs = conflitos(t)
+        if not cs:
+            continue
+        # entre dois textos da mesma prioridade só o primeiro visitado se move: ao sair, o outro fica livre
+        ux, uy = math.cos(math.radians(t["ang"])), math.sin(math.radians(t["ang"]))
+        achou = False
+        for k in range(1, int(ALCANCE_AJUSTE / PASSO_AJUSTE) + 1):
+            for sinal in (1, -1):
+                s = sinal * k * PASSO_AJUSTE
+                nx, ny = t["x"] + s * ux, t["y"] + s * uy
+                nova = caixa(nx, ny, t)
+                if livre(t, nova):
+                    movidos.append({"texto": t["txt"], "nivel": t["level"], "de": (round(t["x"], 1), round(t["y"], 1)),
+                                    "para": (round(nx, 1), round(ny, 1)), "conflito": [o["txt"] for o in cs]})
+                    t["nx"], t["ny"], t["caixa"] = nx, ny, nova
+                    achou = True
+                    break
+            if achou:
+                break
+        if not achou:
+            sem_posicao.append({"texto": t["txt"], "nivel": t["level"], "em": (round(t["x"], 1), round(t["y"], 1)),
+                                "conflito": [o["txt"] for o in cs]})
+
+    # 2. regrava (apaga do fim para o início: posições anteriores seguem válidas)
+    apagar = sorted([t["pos"] for t in removidos] + [t["pos"] for t in vivos if "nx" in t], reverse=True)
+    for p in apagar:
+        dwg.edit.Erase(p)
+    for t in vivos:
+        if "nx" in t:
+            dwg.draw.level = t["level"]
+            dwg.draw.color = t["cor"]
+            dwg.draw.style = t["style"]
+            dwg.draw.Text(t["nx"], t["ny"], t["h"], t["ang"], t["txt"])
+    return {"movidos": movidos, "repeticoes_removidas": len(removidos), "sem_posicao_livre": sem_posicao}
 
 
 # ---------------------------------------------------------------- contrapiso
@@ -992,7 +1132,9 @@ class CAGeometryBuilder:
                     g = _geom_elemento(it_g, nome_g)
                     if g is not None:
                         ja_no_for.add((nome_g, it_g.level, _cor_crua(dwg_geo, pos), g))
-                txt = getattr(it_g, "text", "")
+                # `text` fica com o valor do último Texto lido: só vale para elementos Texto
+                # (senão linhas/blocos herdam "Escala 1:50" e são apagados junto com o cabeçalho).
+                txt = getattr(it_g, "text", "") if nome_g == "Texto" else ""
                 if nome_g == "Texto":
                     if it_g.level == 222 and txt.startswith("Planta "):
                         planta_hdr.append((pos, it_g.x1, it_g.y1))
@@ -1117,6 +1259,7 @@ class CAGeometryBuilder:
 
         # 5b. Anticolisão dos rótulos de pilar (pilares gêmeos de junta etc.)
         rotulos_movidos = resolver_rotulos_pilares(dwg_geo, na_estrutura)
+        textos_ajustados = resolver_textos_sobrepostos(dwg_geo, na_estrutura)
 
         # Garante propriedades do desenho: Formas -> Planta de formas
         dwg_geo.settings.systemId = 2  # Formas (IEDFOR)
@@ -1192,6 +1335,7 @@ class CAGeometryBuilder:
             "plantas_adicionais": copia_plantas,
             "ligacoes_pilares": ligacoes,
             "rotulos_pilares_movidos": rotulos_movidos,
+            "textos_ajustados": textos_ajustados,
             "contrapiso": contrapiso,
             "auditoria": {
                 "estrutura_dentro_da_moldura": estrutura_na_moldura,

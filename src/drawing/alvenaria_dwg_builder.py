@@ -2020,6 +2020,15 @@ class AlvenariaDwgBuilder:
             os.path.join(pasta_edificio, "TIPO A", "PRE_FOR_1aFIADA_TIPO A-R00.DWG"),
             os.path.join(pasta_edificio, "TIPO A", "EP - PRE_FOR_1aFIADA_TIPO A.DWG"),
         ]
+        # Isolamento de pavimento diferenciado: a coluna técnica NUNCA vem de referência do Tipo
+        # (ou de "PRE_FOR_1aFIADA.DWG" genérico, que traz a planta do Tipo inteira deslocada).
+        if "TIPO" not in pavimento_nome.upper():
+            def _e_ref_tipo(p: str) -> bool:
+                nome_u = os.path.basename(p).upper()
+                return (os.path.basename(p).upper() == "PRE_FOR_1AFIADA.DWG"
+                        or "TIPO" in nome_u
+                        or os.path.normcase(os.path.dirname(p)) == os.path.normcase(os.path.join(pasta_edificio, "TIPO A")))
+            candidatos_laterais = [p for p in candidatos_laterais if not _e_ref_tipo(p)]
         # Adiciona backups do proprio pavimento (antigos na pasta e novos em backup_claude)
         from src.core.backup import BACKUP_PASTA
         for pasta_bkp in (pasta_pav, os.path.join(pasta_pav, BACKUP_PASTA)):
